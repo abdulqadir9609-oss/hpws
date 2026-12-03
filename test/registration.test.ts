@@ -76,6 +76,36 @@ describe("WebRTC signaling payload validation", () => {
     });
   });
 
+  it("accepts actionable remote camera startup statuses", () => {
+    const requestId = crypto.randomUUID();
+    const statuses = [
+      "consent-required",
+      "permission-required",
+      "background-restricted",
+      "service-not-running",
+      "camera-busy",
+      "started",
+      "stopped",
+      "denied",
+      "unsupported",
+      "error",
+    ];
+
+    for (const status of statuses) {
+      expect(validate({
+        type: "camera-status",
+        requestId,
+        status,
+        message: "Camera status detail",
+      })).toEqual({
+        type: "camera-status",
+        requestId,
+        status,
+        message: "Camera status detail",
+      });
+    }
+  });
+
   it("rejects malformed or oversized SDP and ICE candidate payloads", () => {
     expect(validate({ type: "offer", sdp: "" })).toBeNull();
     expect(validate({ type: "answer", sdp: "x".repeat(48_001) })).toBeNull();

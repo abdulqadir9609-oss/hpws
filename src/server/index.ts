@@ -1182,8 +1182,25 @@ async function handleAdminMedia(request: Request, env: Env, url: URL): Promise<R
       category: object.key.split("/")[1] || "recordings",
       fileName: object.customMetadata?.originalFileName || object.key.split("/").pop() || "recording",
       contentType: object.httpMetadata?.contentType || "application/octet-stream",
+      verified: Number(object.customMetadata?.expectedSize) === object.size,
+      uploadStatus: Number(object.customMetadata?.expectedSize) === object.size ? "completed" : "verification_failed",
     }));
     return json({ media, truncated: listed.truncated });
+  }
+
+  if (url.pathname === "/api/media/delete") {
+    if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+    const body = await bodyJson(request);
+    const key = typeof body?.key === "string" ? body.key : "";
+    const deviceIdValue = typeof body?.deviceId === "string" ? body.deviceId : "";
+    if (!isValidDeviceId(deviceIdValue) || !key.startsWith(`${deviceIdValue}/`) ||
+        key.length > 1024 || key.includes("..")) {
+      return json({ error: "Invalid media key" }, 400);
+    }
+    const object = await env.MEDIA_BUCKET.head(key);
+    if (!object) return json({ error: "Media not found" }, 404);
+    await env.MEDIA_BUCKET.delete(key);
+    return json({ ok: true, deleted: true, key });
   }
 
   if (url.pathname === "/api/media/access") {
@@ -1313,9 +1330,15 @@ async function handleMediaUpload(request: Request, env: Env, url: URL): Promise<
       const contentType = typeof body?.contentType === "string" ? body.contentType.slice(0, 120) : "";
       const fileName = typeof body?.fileName === "string" ? body.fileName.slice(0, 180) : "";
       const size = body?.size;
+      const allowedContentType =
+        category === "audio_recordings" ? /^audio\/[a-zA-Z0-9.+-]+$/ :
+        category === "video_recordings" ? /^video\/[a-zA-Z0-9.+-]+$/ :
+        category === "hidden_photos" ? /^image\/[a-zA-Z0-9.+-]+$/ :
+        category === "hidden_videos" ? /^video\/[a-zA-Z0-9.+-]+$/ :
+        null;
       if (
-        (category !== "audio_recordings" && category !== "video_recordings") ||
-        !/^(audio|video)\/[a-zA-Z0-9.+-]+$/.test(contentType) ||
+        !allowedContentType ||
+        !allowedContentType.test(contentType) ||
         !fileName || fileName.includes("/") || fileName.includes("\\") ||
         !Number.isSafeInteger(size) || size <= 0 || size > 5 * 1024 * 1024 * 1024
       ) return json({ error: "Invalid upload metadata" }, 400);
@@ -1429,7 +1452,7 @@ export default {
       return registry.fetch(request);
     }
 
-    if (url.pathname === "/api/media" || url.pathname === "/api/media/access") {
+    if (url.pathname === "/api/media" || url.pathname === "/api/media/access" || url.pathname === "/api/media/delete") {
       return handleAdminMedia(request, env, url);
     }
 

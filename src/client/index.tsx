@@ -26,6 +26,8 @@ type MediaItem = {
   category: string;
   fileName: string;
   contentType: string;
+  verified?: boolean;
+  uploadStatus?: string;
 };
 
 const API_BASE = "";
@@ -69,6 +71,7 @@ function App() {
   const [notice, setNotice] = useState("");
   const [mediaDeviceId, setMediaDeviceId] = useState("");
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
+  const [mediaCategory, setMediaCategory] = useState("all");
   const [mediaBusy, setMediaBusy] = useState(false);
   const [mediaError, setMediaError] = useState("");
   const [playingMedia, setPlayingMedia] = useState<{ key: string; url: string; contentType: string; fileName: string } | null>(null);
@@ -89,6 +92,8 @@ function App() {
   const cameraSocket = useRef<WebSocket | null>(null);
   const cameraPeer = useRef<RTCPeerConnection | null>(null);
   const cameraRequestId = useRef("");
+  const cameraStopRequested = useRef(false);
+  const cameraStopTimer = useRef<number | null>(null);
   const cameraVideo = useRef<HTMLVideoElement | null>(null);
 
   const refresh = useCallback(async () => {
@@ -156,6 +161,46 @@ function App() {
       });
     } catch (err) {
       setMediaError(err instanceof Error ? err.message : "Unable to open recording");
+    } finally {
+      setMediaBusy(false);
+    }
+  }
+
+  async function downloadMedia(item: MediaItem) {
+    setMediaBusy(true);
+    setMediaError("");
+    try {
+      const result = await api<{ url: string }>("media/access", token, {
+        deviceId: mediaDeviceId,
+        key: item.key,
+      });
+      const link = document.createElement("a");
+      link.href = new URL(result.url, window.location.origin).toString();
+      link.download = item.fileName;
+      link.rel = "noopener";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch (err) {
+      setMediaError(err instanceof Error ? err.message : "Unable to download media");
+    } finally {
+      setMediaBusy(false);
+    }
+  }
+
+  async function deleteMedia(item: MediaItem) {
+    if (!window.confirm(`Permanently delete "${item.fileName}" from cloud storage? This cannot be undone.`)) return;
+    setMediaBusy(true);
+    setMediaError("");
+    try {
+      await api<{ ok: boolean }>("media/delete", token, {
+        deviceId: mediaDeviceId,
+        key: item.key,
+      });
+      setMediaItems((items) => items.filter((entry) => entry.key !== item.key));
+      if (playingMedia?.key === item.key) setPlayingMedia(null);
+    } catch (err) {
+      setMediaError(err instanceof Error ? err.message : "Unable to delete media");
     } finally {
       setMediaBusy(false);
     }
@@ -288,15 +333,16 @@ function App() {
     }
   }
 
-  function closeCameraConnection(sendStop = false) {
-    const socket = cameraSocket.current;
-    if (socket && socket.readyState === WebSocket.OPEN && sendStop && cameraRequestId.current) {
-      socket.send(JSON.stringify({ type: "camera-stop", requestId: cameraRequestId.current }));
+  function closeCameraConnection() {
+    if (cameraStopTimer.current !== null) {
+      window.clearTimeout(cameraStopTimer.current);
+      cameraStopTimer.current = null;
     }
     try { cameraPeer.current?.close(); } catch {}
     cameraPeer.current = null;
     if (cameraVideo.current) cameraVideo.current.srcObject = null;
     setCameraHasVideo(false);
+    const socket = cameraSocket.current;
     if (socket) {
       socket.onclose = null;
       socket.close();
@@ -310,6 +356,7 @@ function App() {
       return;
     }
     closeCameraConnection();
+    cameraStopRequested.current = false;
     setCameraStatus("connecting");
     setCameraMessage("Connecting securely to the selected phone…");
     try {
@@ -321,17 +368,25 @@ function App() {
         const requestId = crypto.randomUUID();
         cameraRequestId.current = requestId;
         setCameraStatus("requesting");
-        setCameraMessage("Request sent. The phone user must open the app and approve camera access.");
+        setCameraMessage("Request sent to the selected phone. If Android allows the camera service to start in the background, the phone can respond without bringing the app to the foreground; otherwise, the phone user may need to open the app and approve access.");
         socket.send(JSON.stringify({ type: "camera-start", requestId }));
       };
       socket.onmessage = async (event) => {
+        // Ignore every late packet from a superseded camera session, not only status updates.
+        if (cameraSocket.current !== socket) return;
         try {
-          const message = JSON.parse(String(event.data)) as { type?: string; status?: string; message?: string; sdp?: string; candidate?: RTCIceCandidateInit };
+          const message = JSON.parse(String(event.data)) as { type?: string; requestId?: string; status?: string; message?: string; sdp?: string; candidate?: RTCIceCandidateInit };
           if (message.type === "camera-status") {
+            if (message.requestId !== cameraRequestId.current) return;
             const status = message.status || "unknown";
+            if (cameraStopRequested.current && !["stopped", "denied", "error", "unsupported"].includes(status)) return;
             setCameraStatus(status);
             const descriptions: Record<string, string> = {
-              "consent-required": "Open the target phone and approve camera access. No video is sent before approval.",
+              "consent-required": "Camera approval is required on the target phone. No video is sent before approval.",
+              "permission-required": "Camera permission is not granted. The phone user must grant it in Android settings or the app before streaming can start.",
+              "background-restricted": "Android blocked the camera service from starting in the background. Open the phone app and retry; Android does not allow this restriction to be bypassed.",
+              "service-not-running": "The phone is not running an eligible camera foreground service. Open the phone app and start an approved camera session.",
+              "camera-busy": "The phone camera is currently in use by another app or service. Close that camera session and retry.",
               started: "Camera approved. Establishing the video-only connection…",
               stopped: "The phone camera stream has stopped.",
               denied: "Camera access was declined on the phone.",
@@ -339,7 +394,7 @@ function App() {
               error: message.message || "The phone reported a camera error.",
             };
             setCameraMessage(descriptions[status] || message.message || `Phone status: ${status}`);
-            if (status === "started" && cameraSocket.current === socket && !cameraPeer.current) {
+            if (status === "started" && !cameraStopRequested.current && cameraSocket.current === socket && !cameraPeer.current) {
               const pc = new RTCPeerConnection({ iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }] });
               cameraPeer.current = pc;
               pc.addTransceiver("video", { direction: "recvonly" });
@@ -374,7 +429,7 @@ function App() {
               }
             }
             if (status === "stopped" || status === "denied" || status === "error" || status === "unsupported") {
-              closeCameraConnection(false);
+              closeCameraConnection();
             }
           } else if (message.type === "answer" && message.sdp && cameraPeer.current) {
             await cameraPeer.current.setRemoteDescription({ type: "answer", sdp: message.sdp });
@@ -401,9 +456,39 @@ function App() {
   }
 
   function stopRemoteCamera() {
-    closeCameraConnection(true);
+    const socket = cameraSocket.current;
+    const requestId = cameraRequestId.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN || !requestId) {
+      closeCameraConnection();
+      setCameraStatus("stopped");
+      setCameraMessage("Camera connection closed.");
+      return;
+    }
+
+    cameraStopRequested.current = true;
+    try {
+      socket.send(JSON.stringify({ type: "camera-stop", requestId }));
+    } catch {
+      closeCameraConnection();
+      setCameraStatus("error");
+      setCameraMessage("Unable to send the camera stop request. The connection was closed.");
+      return;
+    }
+
+    try { cameraPeer.current?.close(); } catch {}
+    cameraPeer.current = null;
+    if (cameraVideo.current) cameraVideo.current.srcObject = null;
+    setCameraHasVideo(false);
     setCameraStatus("stopping");
-    setCameraMessage("Camera stop request sent. Waiting for the phone to stop sharing.");
+    setCameraMessage("Stop request sent. Waiting for the phone to confirm that camera sharing has stopped.");
+
+    if (cameraStopTimer.current !== null) window.clearTimeout(cameraStopTimer.current);
+    cameraStopTimer.current = window.setTimeout(() => {
+      if (cameraSocket.current !== socket || cameraRequestId.current !== requestId) return;
+      closeCameraConnection();
+      setCameraStatus("timeout");
+      setCameraMessage("The phone did not confirm that camera sharing stopped. The Controller connection was closed; check the phone before starting another session.");
+    }, 10000);
   }
 
   function formatBytes(value: number): string {
@@ -553,7 +638,8 @@ function App() {
                   <button className="hp-button hp-danger" disabled={busy} onClick={() => void decide(item.installId, "reject")}>Reject</button>
                 </div>
               </article>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -593,10 +679,10 @@ function App() {
 
       <section className="hp-panel">
         <div className="hp-section-heading">
-          <div><p className="hp-eyebrow">PRIVATE CLOUD STORAGE</p><h2>Recordings</h2></div>
+          <div><p className="hp-eyebrow">PRIVATE CLOUD STORAGE</p><h2>Vault media</h2></div>
           <button className="hp-button hp-secondary" disabled={mediaBusy || !mediaDeviceId} onClick={() => void loadMedia(mediaDeviceId)}>Refresh recordings</button>
         </div>
-        <p className="hp-muted">Recordings are stored privately in Cloudflare R2 and can only be opened from an authenticated administrator session.</p>
+        <p className="hp-muted">Photos, videos, and audio are stored privately in Cloudflare R2. Select a category to filter the selected phone's Vault media. Cloud deletion is permanent; it does not delete the original Gallery file on the phone.</p>
         <label htmlFor="media-device">Select phone</label>
         <select id="media-device" value={mediaDeviceId} onChange={(event) => void loadMedia(event.target.value)}>
           <option value="">Choose an authorized device</option>
@@ -604,24 +690,52 @@ function App() {
             <option key={device.deviceId} value={device.deviceId}>{device.label || "Android device"} · {device.deviceId}</option>
           ))}
         </select>
-        {mediaBusy && <p className="hp-muted" role="status">Loading recordings…</p>}
+        {mediaDeviceId && <div className="hp-form" style={{ marginTop: 12 }}>
+          <label htmlFor="media-category">Filter category</label>
+          <select id="media-category" value={mediaCategory} onChange={(event) => setMediaCategory(event.target.value)}>
+            <option value="all">All media</option>
+            <option value="audio_recordings">Audio recordings</option>
+            <option value="video_recordings">Video recordings</option>
+            <option value="hidden_photos">Hidden photos</option>
+            <option value="hidden_videos">Hidden videos</option>
+          </select>
+        </div>}
+        {mediaBusy && <p className="hp-muted" role="status">Loading or updating media…</p>}
         {mediaError && <p className="hp-alert hp-error" role="alert">{mediaError}</p>}
         {mediaDeviceId && !mediaBusy && mediaItems.length === 0 && !mediaError && (
-          <div className="hp-empty">No uploaded recordings were found for this device.</div>
+          <div className="hp-empty">No uploaded Vault media was found for this device.</div>
         )}
-        {mediaItems.length > 0 && (
+        {mediaItems.filter((item) => mediaCategory === "all" || item.category === mediaCategory).length > 0 && (
           <div className="hp-list">
-            {mediaItems.map((item) => (
+            {mediaItems.filter((item) => mediaCategory === "all" || item.category === mediaCategory).map((item) => {
+              const possibleDuplicates = mediaItems.filter((other) =>
+                other.key !== item.key &&
+                other.category === item.category &&
+                other.fileName.toLowerCase() === item.fileName.toLowerCase() &&
+                other.size === item.size
+              );
+              return (
               <article className="hp-device" key={item.key}>
                 <div className="hp-device-main">
                   <strong>{item.fileName}</strong>
                   <span>{item.category.replaceAll("_", " ")} · {formatBytes(item.size)}</span>
                   <span>Uploaded: {dateLabel(Date.parse(item.uploadedAt))}</span>
+                  <span role="status">{item.verified ? "Upload verified" : "Verification unavailable — keep the phone copy"}</span>
+                  {possibleDuplicates.length > 0 && (
+                    <span role="status">Possible duplicate: {possibleDuplicates.length} matching file(s) by category, name and size. Review before deleting.</span>
+                  )}
                 </div>
                 <div className="hp-actions">
-                  <button className="hp-button hp-primary" disabled={mediaBusy} onClick={() => void playMedia(item)}>
-                    {playingMedia?.key === item.key ? "Reload player" : "Play"}
-                  </button>
+                  {(item.contentType.startsWith("audio/") || item.contentType.startsWith("video/")) && (
+                    <button className="hp-button hp-primary" disabled={mediaBusy} onClick={() => void playMedia(item)}>
+                      {playingMedia?.key === item.key ? "Reload player" : "Play"}
+                    </button>
+                  )}
+                  {item.contentType.startsWith("image/") && (
+                    <button className="hp-button hp-primary" disabled={mediaBusy} onClick={() => void playMedia(item)}>Preview</button>
+                  )}
+                  <button className="hp-button hp-secondary" disabled={mediaBusy} onClick={() => void downloadMedia(item)}>Download</button>
+                  <button className="hp-button hp-danger" disabled={mediaBusy} onClick={() => void deleteMedia(item)}>Delete cloud copy</button>
                 </div>
               </article>
             ))}
@@ -632,6 +746,8 @@ function App() {
             <h3>{playingMedia.fileName}</h3>
             {playingMedia.contentType.startsWith("video/") ? (
               <video controls playsInline preload="metadata" src={playingMedia.url} style={{ width: "100%", maxHeight: "65vh", background: "#000" }} />
+            ) : playingMedia.contentType.startsWith("image/") ? (
+              <img src={playingMedia.url} alt={playingMedia.fileName} style={{ width: "100%", maxHeight: "65vh", objectFit: "contain" }} />
             ) : (
               <audio controls preload="metadata" src={playingMedia.url} style={{ width: "100%" }} />
             )}
@@ -642,16 +758,16 @@ function App() {
       <section className="hp-panel">
         <p className="hp-eyebrow">REMOTE CAMERA</p>
         <h2>Live phone camera</h2>
-        <p className="hp-muted">Select an authorized phone to request its rear camera. The phone user must open the app, grant camera permission, and approve the request. Video only; microphone audio is disabled.</p>
+        <p className="hp-muted">Request the selected phone’s rear camera, even when the Calculator app is minimized or no longer visible in recent apps. Background start is subject to Android foreground-service and camera restrictions; if Android blocks it, the phone user must open the app and approve access. Video only; microphone audio is disabled.</p>
         <label htmlFor="camera-device">Select phone</label>
-        <select id="camera-device" value={cameraDeviceId} onChange={(event) => setCameraDeviceId(event.target.value)}>
+        <select id="camera-device" value={cameraDeviceId} onChange={(event) => setCameraDeviceId(event.target.value)} disabled={["connecting", "requesting", "live", "stopping"].includes(cameraStatus)}>
           <option value="">Choose an authorized device</option>
           {devices.filter((device) => !device.revoked).map((device) => (
             <option key={device.deviceId} value={device.deviceId}>{device.label || "Android device"} · {device.deviceId}</option>
           ))}
         </select>
         <div className="hp-actions">
-          <button className="hp-button hp-primary" onClick={() => void startRemoteCamera()} disabled={!cameraDeviceId || ["connecting", "requesting", "live"].includes(cameraStatus)}>
+          <button className="hp-button hp-primary" onClick={() => void startRemoteCamera()} disabled={!cameraDeviceId || ["connecting", "requesting", "live", "stopping"].includes(cameraStatus)}>
             {cameraStatus === "connecting" ? "Connecting…" : cameraStatus === "requesting" ? "Waiting for phone approval…" : "Camera ON"}
           </button>
           <button className="hp-button hp-danger" onClick={stopRemoteCamera} disabled={!cameraSocket.current && !cameraPeer.current}>
