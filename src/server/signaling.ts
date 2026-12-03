@@ -42,7 +42,18 @@ export function validateSignalingMessage(value: unknown): Record<string, unknown
   }
 
   if (data.type === "screen-share-status" || data.type === "camera-status") {
-    const allowed = ["consent-required", "started", "stopped", "denied", "unsupported", "error"];
+    const allowed = [
+      "consent-required",
+      "permission-required",
+      "background-restricted",
+      "service-not-running",
+      "camera-busy",
+      "started",
+      "stopped",
+      "denied",
+      "unsupported",
+      "error",
+    ];
     if (
       typeof data.requestId !== "string" ||
       !/^[A-Za-z0-9_-]{12,80}$/.test(data.requestId) ||
