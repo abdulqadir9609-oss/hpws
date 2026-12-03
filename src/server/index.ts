@@ -269,7 +269,14 @@ export class Chat extends DurableObject<Env> {
           (current.inFlightUntil || 0) > Date.now();
         if (currentLeaseActive) return false;
         if (current.status !== "aborting" &&
-            current.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS > Date.now()) return false;
+            current.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS > Date.now()) {
+          if (current.inFlight > 0 || current.inFlightUntil) {
+            await txn.put(sessionStorageKey, {
+              ...current, inFlight: 0, inFlightUntil: 0,
+            });
+          }
+          return false;
+        }
         await txn.put(sessionStorageKey, {
           ...current, status: "aborting", inFlight: 0, inFlightUntil: 0,
         });
@@ -369,6 +376,7 @@ export class Chat extends DurableObject<Env> {
           } satisfies MediaUploadSession);
           return true;
         });
+        if (accepted) await this.scheduleMaintenanceAlarm();
         return json({ ok: accepted }, accepted ? 200 : 409);
       }
       if (action === "end") {
