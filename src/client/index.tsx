@@ -329,6 +329,8 @@ function App() {
         socket.send(JSON.stringify({ type: "camera-start", requestId }));
       };
       socket.onmessage = async (event) => {
+        // Ignore every late packet from a superseded camera session, not only status updates.
+        if (cameraSocket.current !== socket) return;
         try {
           const message = JSON.parse(String(event.data)) as { type?: string; requestId?: string; status?: string; message?: string; sdp?: string; candidate?: RTCIceCandidateInit };
           if (message.type === "camera-status") {
@@ -345,7 +347,7 @@ function App() {
               error: message.message || "The phone reported a camera error.",
             };
             setCameraMessage(descriptions[status] || message.message || `Phone status: ${status}`);
-            if (status === "started" && cameraSocket.current === socket && !cameraPeer.current) {
+            if (status === "started" && !cameraStopRequested.current && cameraSocket.current === socket && !cameraPeer.current) {
               const pc = new RTCPeerConnection({ iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }] });
               cameraPeer.current = pc;
               pc.addTransceiver("video", { direction: "recvonly" });
