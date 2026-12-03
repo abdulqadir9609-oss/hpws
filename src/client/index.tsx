@@ -85,6 +85,7 @@ function App() {
   const [cameraDeviceId, setCameraDeviceId] = useState("");
   const [cameraStatus, setCameraStatus] = useState("idle");
   const [cameraMessage, setCameraMessage] = useState("");
+  const [cameraHasVideo, setCameraHasVideo] = useState(false);
   const cameraSocket = useRef<WebSocket | null>(null);
   const cameraPeer = useRef<RTCPeerConnection | null>(null);
   const cameraRequestId = useRef("");
@@ -295,6 +296,7 @@ function App() {
     try { cameraPeer.current?.close(); } catch {}
     cameraPeer.current = null;
     if (cameraVideo.current) cameraVideo.current.srcObject = null;
+    setCameraHasVideo(false);
     if (socket) {
       socket.onclose = null;
       socket.close();
@@ -344,6 +346,7 @@ function App() {
               pc.ontrack = (trackEvent) => {
                 if (cameraVideo.current) {
                   cameraVideo.current.srcObject = trackEvent.streams[0] || new MediaStream([trackEvent.track]);
+                  setCameraHasVideo(true);
                   void cameraVideo.current.play().catch(() => {});
                 }
               };
@@ -658,7 +661,7 @@ function App() {
         <p className="hp-muted" role="status">{cameraMessage || "No remote camera session is active."}</p>
         <div className="hp-camera-preview">
           <video ref={cameraVideo} autoPlay playsInline muted aria-label="Live video from selected phone" />
-          {!cameraVideo.current?.srcObject && <span>Live phone video will appear here after approval</span>}
+          {!cameraHasVideo && <span>Live phone video will appear here after approval</span>}
         </div>
         <p className="hp-footnote">The Controller does not access its own webcam. The stream comes only from the selected phone after local approval.</p>
       </section>
