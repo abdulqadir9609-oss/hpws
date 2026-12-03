@@ -71,3 +71,17 @@ JSON with the upload `key` and `uploadId`. This abandons an incomplete multipart
 ## Important current limitation
 
 This is the Worker-side upload foundation only. The Android app is not yet wired to call these endpoints when a recording segment is finalized, and the Web Controller media browser/download UI is not yet implemented. Do not delete local recordings based only on part-upload success; only a verified complete response is an upload confirmation.
+
+
+## Multipart upload-session tracking and cleanup
+
+The Worker records each newly initialized multipart upload in the registry Durable Object. The record is scoped to the authenticated device and contains the R2 object key, upload ID, creation time, last activity time, in-flight operation count, and cleanup state.
+
+- Each part upload, completion, and explicit abort must acquire an in-flight session operation before calling R2.
+- Part activity refreshes the session timestamp. The in-flight count prevents the cleanup alarm from aborting a request that is currently being processed.
+- Only tracked sessions with no in-flight operation and at least six days of inactivity are eligible for automatic abort. This leaves a 24-hour margin before R2's documented seven-day incomplete multipart upload expiry.
+- Cleanup marks a session as aborting before calling R2, so a concurrent part request cannot start after cleanup claims it.
+- If R2 abort fails, the session remains tracked and cleanup retries later. The Durable Object alarm shares its schedule with existing ticket, login-limit, and revocation maintenance.
+- The implementation does not attempt to list active multipart uploads through the R2Bucket API.
+
+A phone should continue to retain its local source recording until the upload completion response confirms the expected object size.
