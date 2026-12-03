@@ -195,7 +195,7 @@ export class Chat extends DurableObject<Env> {
       ...Array.from(tickets.values(), (ticket) => ticket.expiresAt),
       ...Array.from(loginLimits.values(), (limit) => limit.resetAt),
       ...Array.from(uploadSessions.values(), (session) =>
-        session.status === "aborting"
+        session.status === "aborting" && session.inFlight === 0
           ? Date.now() + 60_000
           : session.inFlight > 0
             ? Math.min(session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS, session.inFlightUntil || 0)
