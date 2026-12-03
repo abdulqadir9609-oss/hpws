@@ -75,7 +75,9 @@ function App() {
   const [screenDeviceId, setScreenDeviceId] = useState("");
   const [screenStatus, setScreenStatus] = useState("idle");
   const [screenMessage, setScreenMessage] = useState("");
+  const [screenImage, setScreenImage] = useState("");
   const screenSocket = useRef<WebSocket | null>(null);
+  const screenChunks = useRef<Map<string, { kind: string; count: number; parts: string[] }>>(new Map());
 
   const refresh = useCallback(async () => {
     if (!token) return;
@@ -164,6 +166,8 @@ function App() {
       return;
     }
     closeScreenSocket();
+    setScreenImage("");
+    screenChunks.current.clear();
     setScreenStatus("connecting");
     setScreenMessage("Connecting securely to the selected phone…");
     try {
@@ -181,6 +185,26 @@ function App() {
       };
       socket.onmessage = (event) => {
         try {
+          if (typeof event.data === "string" && event.data.startsWith("HP_BEGIN|")) {
+            const [, kind, id, rawCount] = event.data.split("|");
+            const count = Number(rawCount);
+            if ((kind !== "SCREENSHOT" && kind !== "FRAME") || !id || !Number.isInteger(count) || count < 1 || count > 4096) return;
+            screenChunks.current.set(id, { kind, count, parts: new Array(count) });
+            return;
+          }
+          if (typeof event.data === "string" && event.data.startsWith("HP_PART|")) {
+            const [, id, rawIndex, payload] = event.data.split("|");
+            const chunk = screenChunks.current.get(id);
+            const index = Number(rawIndex);
+            if (!chunk || !Number.isInteger(index) || index < 0 || index >= chunk.count || !payload) return;
+            chunk.parts[index] = payload;
+            if (chunk.parts.every((part) => typeof part === "string" && part.length > 0)) {
+              const dataUrl = `data:image/jpeg;base64,${chunk.parts.join("")}`;
+              if (chunk.kind === "SCREENSHOT") setScreenImage(dataUrl);
+              screenChunks.current.delete(id);
+            }
+            return;
+          }
           const message = JSON.parse(String(event.data)) as { type?: string; status?: string; message?: string };
           if (message.type === "screen-share-status") {
             const status = message.status || "unknown";
@@ -486,7 +510,13 @@ function App() {
           </button>
         </div>
         <p className="hp-muted" role="status">{screenMessage || "No screen-sharing session is active."}</p>
-        <p className="hp-footnote">Live video and in-controller screenshots become available after the Android screen-capture and WebRTC receiver are implemented. No screenshot is saved to the phone’s Gallery or Vault.</p>
+        {screenImage && (
+          <div className="hp-media-player">
+            <h3>Latest phone screenshot</h3>
+            <img src={screenImage} alt="Latest screenshot shared by the authorized phone" style={{ display: "block", width: "100%", maxHeight: "70vh", objectFit: "contain", background: "#000" }} />
+          </div>
+        )}
+        <p className="hp-footnote">Screenshots are displayed only in this authenticated Controller session and are not saved to the phone’s Gallery or Vault.</p>
       </section>
       <footer className="hp-footer">HP Web Controller · Secure administrator session</footer>
     </main>
