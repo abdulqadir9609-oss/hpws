@@ -205,7 +205,35 @@ function App() {
             }
             return;
           }
-          const message = JSON.parse(String(event.data)) as { type?: string; status?: string; message?: string };
+          const message = JSON.parse(String(event.data)) as { type?: string; status?: string; message?: string; kind?: string; id?: string; index?: number; count?: number; data?: string };
+          if (message.type === "screen-frame-chunk") {
+            if (!message.id || (message.kind !== "SCREENSHOT" && message.kind !== "FRAME") ||
+                !Number.isInteger(message.index) || !Number.isInteger(message.count) ||
+                !message.data || message.data.length > 8000 || (message.count || 0) < 1 ||
+                (message.count || 0) > 4096 || (message.index || 0) < 0 ||
+                (message.index || 0) >= (message.count || 0)) return;
+            let chunk = screenChunks.current.get(message.id);
+            if (!chunk) {
+              if (screenChunks.current.size >= 4) {
+                const oldest = screenChunks.current.keys().next().value;
+                if (oldest) screenChunks.current.delete(oldest);
+              }
+              chunk = { kind: message.kind, count: message.count!, parts: new Array(message.count!) };
+              screenChunks.current.set(message.id, chunk);
+            }
+            if (chunk.kind !== message.kind || chunk.count !== message.count) {
+              screenChunks.current.delete(message.id);
+              return;
+            }
+            chunk.parts[message.index!] = message.data;
+            if (chunk.parts.every((part) => typeof part === "string" && part.length > 0)) {
+              if (chunk.kind === "SCREENSHOT") {
+                setScreenImage(`data:image/jpeg;base64,${chunk.parts.join("")}`);
+              }
+              screenChunks.current.delete(message.id);
+            }
+            return;
+          }
           if (message.type === "screen-share-status") {
             const status = message.status || "unknown";
             setScreenStatus(status);
