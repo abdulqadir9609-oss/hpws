@@ -1074,6 +1074,18 @@ export class Chat extends DurableObject<Env> {
       return;
     }
 
+    const controllerCommands = new Set([
+      "screen-share-request", "screen-share-stop", "camera-start", "camera-stop",
+    ]);
+    const phoneStatuses = new Set(["screen-share-status", "camera-status"]);
+    if (
+      (controllerCommands.has(String(validated.type)) && sender.role !== "controller") ||
+      (phoneStatuses.has(String(validated.type)) && sender.role !== "phone")
+    ) {
+      ws.close(1008, "Signaling message not permitted for this role");
+      return;
+    }
+
     for (const peer of this.ctx.getWebSockets()) {
       if (peer === ws) continue;
 
