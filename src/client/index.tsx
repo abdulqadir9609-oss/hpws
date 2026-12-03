@@ -69,6 +69,7 @@ function App() {
   const [notice, setNotice] = useState("");
   const [mediaDeviceId, setMediaDeviceId] = useState("");
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
+  const [mediaCategory, setMediaCategory] = useState("all");
   const [mediaBusy, setMediaBusy] = useState(false);
   const [mediaError, setMediaError] = useState("");
   const [playingMedia, setPlayingMedia] = useState<{ key: string; url: string; contentType: string; fileName: string } | null>(null);
@@ -158,6 +159,46 @@ function App() {
       });
     } catch (err) {
       setMediaError(err instanceof Error ? err.message : "Unable to open recording");
+    } finally {
+      setMediaBusy(false);
+    }
+  }
+
+  async function downloadMedia(item: MediaItem) {
+    setMediaBusy(true);
+    setMediaError("");
+    try {
+      const result = await api<{ url: string }>("media/access", token, {
+        deviceId: mediaDeviceId,
+        key: item.key,
+      });
+      const link = document.createElement("a");
+      link.href = new URL(result.url, window.location.origin).toString();
+      link.download = item.fileName;
+      link.rel = "noopener";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch (err) {
+      setMediaError(err instanceof Error ? err.message : "Unable to download media");
+    } finally {
+      setMediaBusy(false);
+    }
+  }
+
+  async function deleteMedia(item: MediaItem) {
+    if (!window.confirm(`Permanently delete "${item.fileName}" from cloud storage? This cannot be undone.`)) return;
+    setMediaBusy(true);
+    setMediaError("");
+    try {
+      await api<{ ok: boolean }>("media/delete", token, {
+        deviceId: mediaDeviceId,
+        key: item.key,
+      });
+      setMediaItems((items) => items.filter((entry) => entry.key !== item.key));
+      if (playingMedia?.key === item.key) setPlayingMedia(null);
+    } catch (err) {
+      setMediaError(err instanceof Error ? err.message : "Unable to delete media");
     } finally {
       setMediaBusy(false);
     }
@@ -635,10 +676,10 @@ function App() {
 
       <section className="hp-panel">
         <div className="hp-section-heading">
-          <div><p className="hp-eyebrow">PRIVATE CLOUD STORAGE</p><h2>Recordings</h2></div>
+          <div><p className="hp-eyebrow">PRIVATE CLOUD STORAGE</p><h2>Vault media</h2></div>
           <button className="hp-button hp-secondary" disabled={mediaBusy || !mediaDeviceId} onClick={() => void loadMedia(mediaDeviceId)}>Refresh recordings</button>
         </div>
-        <p className="hp-muted">Recordings are stored privately in Cloudflare R2 and can only be opened from an authenticated administrator session.</p>
+        <p className="hp-muted">Photos, videos, and audio are stored privately in Cloudflare R2. Select a category to filter the selected phone's Vault media. Cloud deletion is permanent; it does not delete the original Gallery file on the phone.</p>
         <label htmlFor="media-device">Select phone</label>
         <select id="media-device" value={mediaDeviceId} onChange={(event) => void loadMedia(event.target.value)}>
           <option value="">Choose an authorized device</option>
@@ -646,14 +687,24 @@ function App() {
             <option key={device.deviceId} value={device.deviceId}>{device.label || "Android device"} · {device.deviceId}</option>
           ))}
         </select>
-        {mediaBusy && <p className="hp-muted" role="status">Loading recordings…</p>}
+        {mediaDeviceId && <div className="hp-form" style={{ marginTop: 12 }}>
+          <label htmlFor="media-category">Filter category</label>
+          <select id="media-category" value={mediaCategory} onChange={(event) => setMediaCategory(event.target.value)}>
+            <option value="all">All media</option>
+            <option value="audio_recordings">Audio recordings</option>
+            <option value="video_recordings">Video recordings</option>
+            <option value="hidden_photos">Hidden photos</option>
+            <option value="hidden_videos">Hidden videos</option>
+          </select>
+        </div>}
+        {mediaBusy && <p className="hp-muted" role="status">Loading or updating media…</p>}
         {mediaError && <p className="hp-alert hp-error" role="alert">{mediaError}</p>}
         {mediaDeviceId && !mediaBusy && mediaItems.length === 0 && !mediaError && (
-          <div className="hp-empty">No uploaded recordings were found for this device.</div>
+          <div className="hp-empty">No uploaded Vault media was found for this device.</div>
         )}
-        {mediaItems.length > 0 && (
+        {mediaItems.filter((item) => mediaCategory === "all" || item.category === mediaCategory).length > 0 && (
           <div className="hp-list">
-            {mediaItems.map((item) => (
+            {mediaItems.filter((item) => mediaCategory === "all" || item.category === mediaCategory).map((item) => (
               <article className="hp-device" key={item.key}>
                 <div className="hp-device-main">
                   <strong>{item.fileName}</strong>
@@ -661,9 +712,16 @@ function App() {
                   <span>Uploaded: {dateLabel(Date.parse(item.uploadedAt))}</span>
                 </div>
                 <div className="hp-actions">
-                  <button className="hp-button hp-primary" disabled={mediaBusy} onClick={() => void playMedia(item)}>
-                    {playingMedia?.key === item.key ? "Reload player" : "Play"}
-                  </button>
+                  {(item.contentType.startsWith("audio/") || item.contentType.startsWith("video/")) && (
+                    <button className="hp-button hp-primary" disabled={mediaBusy} onClick={() => void playMedia(item)}>
+                      {playingMedia?.key === item.key ? "Reload player" : "Play"}
+                    </button>
+                  )}
+                  {item.contentType.startsWith("image/") && (
+                    <button className="hp-button hp-primary" disabled={mediaBusy} onClick={() => void playMedia(item)}>Preview</button>
+                  )}
+                  <button className="hp-button hp-secondary" disabled={mediaBusy} onClick={() => void downloadMedia(item)}>Download</button>
+                  <button className="hp-button hp-danger" disabled={mediaBusy} onClick={() => void deleteMedia(item)}>Delete cloud copy</button>
                 </div>
               </article>
             ))}
@@ -674,6 +732,8 @@ function App() {
             <h3>{playingMedia.fileName}</h3>
             {playingMedia.contentType.startsWith("video/") ? (
               <video controls playsInline preload="metadata" src={playingMedia.url} style={{ width: "100%", maxHeight: "65vh", background: "#000" }} />
+            ) : playingMedia.contentType.startsWith("image/") ? (
+              <img src={playingMedia.url} alt={playingMedia.fileName} style={{ width: "100%", maxHeight: "65vh", objectFit: "contain" }} />
             ) : (
               <audio controls preload="metadata" src={playingMedia.url} style={{ width: "100%" }} />
             )}
