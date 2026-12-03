@@ -89,6 +89,7 @@ function App() {
   const cameraSocket = useRef<WebSocket | null>(null);
   const cameraPeer = useRef<RTCPeerConnection | null>(null);
   const cameraRequestId = useRef("");
+  const cameraStopRequested = useRef(false);
   const cameraStopTimer = useRef<number | null>(null);
   const cameraVideo = useRef<HTMLVideoElement | null>(null);
 
@@ -312,6 +313,7 @@ function App() {
       return;
     }
     closeCameraConnection();
+    cameraStopRequested.current = false;
     setCameraStatus("connecting");
     setCameraMessage("Connecting securely to the selected phone…");
     try {
@@ -332,6 +334,7 @@ function App() {
           if (message.type === "camera-status") {
             if (message.requestId !== cameraRequestId.current) return;
             const status = message.status || "unknown";
+            if (cameraStopRequested.current && !["stopped", "denied", "error", "unsupported"].includes(status)) return;
             setCameraStatus(status);
             const descriptions: Record<string, string> = {
               "consent-required": "Open the target phone and approve camera access. No video is sent before approval.",
@@ -413,6 +416,7 @@ function App() {
       return;
     }
 
+    cameraStopRequested.current = true;
     try {
       socket.send(JSON.stringify({ type: "camera-stop", requestId }));
     } catch {
