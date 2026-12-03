@@ -89,6 +89,7 @@ function App() {
   const cameraSocket = useRef<WebSocket | null>(null);
   const cameraPeer = useRef<RTCPeerConnection | null>(null);
   const cameraRequestId = useRef("");
+  const cameraStopTimer = useRef<number | null>(null);
   const cameraVideo = useRef<HTMLVideoElement | null>(null);
 
   const refresh = useCallback(async () => {
@@ -288,15 +289,16 @@ function App() {
     }
   }
 
-  function closeCameraConnection(sendStop = false) {
-    const socket = cameraSocket.current;
-    if (socket && socket.readyState === WebSocket.OPEN && sendStop && cameraRequestId.current) {
-      socket.send(JSON.stringify({ type: "camera-stop", requestId: cameraRequestId.current }));
+  function closeCameraConnection() {
+    if (cameraStopTimer.current !== null) {
+      window.clearTimeout(cameraStopTimer.current);
+      cameraStopTimer.current = null;
     }
     try { cameraPeer.current?.close(); } catch {}
     cameraPeer.current = null;
     if (cameraVideo.current) cameraVideo.current.srcObject = null;
     setCameraHasVideo(false);
+    const socket = cameraSocket.current;
     if (socket) {
       socket.onclose = null;
       socket.close();
@@ -326,8 +328,9 @@ function App() {
       };
       socket.onmessage = async (event) => {
         try {
-          const message = JSON.parse(String(event.data)) as { type?: string; status?: string; message?: string; sdp?: string; candidate?: RTCIceCandidateInit };
+          const message = JSON.parse(String(event.data)) as { type?: string; requestId?: string; status?: string; message?: string; sdp?: string; candidate?: RTCIceCandidateInit };
           if (message.type === "camera-status") {
+            if (message.requestId !== cameraRequestId.current) return;
             const status = message.status || "unknown";
             setCameraStatus(status);
             const descriptions: Record<string, string> = {
@@ -374,7 +377,7 @@ function App() {
               }
             }
             if (status === "stopped" || status === "denied" || status === "error" || status === "unsupported") {
-              closeCameraConnection(false);
+              closeCameraConnection();
             }
           } else if (message.type === "answer" && message.sdp && cameraPeer.current) {
             await cameraPeer.current.setRemoteDescription({ type: "answer", sdp: message.sdp });
@@ -401,9 +404,38 @@ function App() {
   }
 
   function stopRemoteCamera() {
-    closeCameraConnection(true);
+    const socket = cameraSocket.current;
+    const requestId = cameraRequestId.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN || !requestId) {
+      closeCameraConnection();
+      setCameraStatus("stopped");
+      setCameraMessage("Camera connection closed.");
+      return;
+    }
+
+    try {
+      socket.send(JSON.stringify({ type: "camera-stop", requestId }));
+    } catch {
+      closeCameraConnection();
+      setCameraStatus("error");
+      setCameraMessage("Unable to send the camera stop request. The connection was closed.");
+      return;
+    }
+
+    try { cameraPeer.current?.close(); } catch {}
+    cameraPeer.current = null;
+    if (cameraVideo.current) cameraVideo.current.srcObject = null;
+    setCameraHasVideo(false);
     setCameraStatus("stopping");
-    setCameraMessage("Camera stop request sent. Waiting for the phone to stop sharing.");
+    setCameraMessage("Stop request sent. Waiting for the phone to confirm that camera sharing has stopped.");
+
+    if (cameraStopTimer.current !== null) window.clearTimeout(cameraStopTimer.current);
+    cameraStopTimer.current = window.setTimeout(() => {
+      if (cameraSocket.current !== socket || cameraRequestId.current !== requestId) return;
+      closeCameraConnection();
+      setCameraStatus("timeout");
+      setCameraMessage("The phone did not confirm that camera sharing stopped. The Controller connection was closed; check the phone before starting another session.");
+    }, 10000);
   }
 
   function formatBytes(value: number): string {
@@ -644,14 +676,14 @@ function App() {
         <h2>Live phone camera</h2>
         <p className="hp-muted">Select an authorized phone to request its rear camera. The phone user must open the app, grant camera permission, and approve the request. Video only; microphone audio is disabled.</p>
         <label htmlFor="camera-device">Select phone</label>
-        <select id="camera-device" value={cameraDeviceId} onChange={(event) => setCameraDeviceId(event.target.value)}>
+        <select id="camera-device" value={cameraDeviceId} onChange={(event) => setCameraDeviceId(event.target.value)} disabled={["connecting", "requesting", "live", "stopping"].includes(cameraStatus)}>
           <option value="">Choose an authorized device</option>
           {devices.filter((device) => !device.revoked).map((device) => (
             <option key={device.deviceId} value={device.deviceId}>{device.label || "Android device"} · {device.deviceId}</option>
           ))}
         </select>
         <div className="hp-actions">
-          <button className="hp-button hp-primary" onClick={() => void startRemoteCamera()} disabled={!cameraDeviceId || ["connecting", "requesting", "live"].includes(cameraStatus)}>
+          <button className="hp-button hp-primary" onClick={() => void startRemoteCamera()} disabled={!cameraDeviceId || ["connecting", "requesting", "live", "stopping"].includes(cameraStatus)}>
             {cameraStatus === "connecting" ? "Connecting…" : cameraStatus === "requesting" ? "Waiting for phone approval…" : "Camera ON"}
           </button>
           <button className="hp-button hp-danger" onClick={stopRemoteCamera} disabled={!cameraSocket.current && !cameraPeer.current}>
