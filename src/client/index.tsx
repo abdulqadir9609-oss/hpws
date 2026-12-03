@@ -210,7 +210,7 @@ function App() {
             if (!message.id || (message.kind !== "SCREENSHOT" && message.kind !== "FRAME") ||
                 !Number.isInteger(message.index) || !Number.isInteger(message.count) ||
                 !message.data || message.data.length > 8000 || (message.count || 0) < 1 ||
-                (message.count || 0) > 4096 || (message.index || 0) < 0 ||
+                (message.count || 0) > 256 || (message.index || 0) < 0 ||
                 (message.index || 0) >= (message.count || 0)) return;
             let chunk = screenChunks.current.get(message.id);
             if (!chunk) {
@@ -227,9 +227,7 @@ function App() {
             }
             chunk.parts[message.index!] = message.data;
             if (chunk.parts.every((part) => typeof part === "string" && part.length > 0)) {
-              if (chunk.kind === "SCREENSHOT") {
-                setScreenImage(`data:image/jpeg;base64,${chunk.parts.join("")}`);
-              }
+              setScreenImage(`data:image/jpeg;base64,${chunk.parts.join("")}`);
               screenChunks.current.delete(message.id);
             }
             return;
