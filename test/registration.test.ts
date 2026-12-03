@@ -926,4 +926,102 @@ describe("HPWS Device Registration and Security", () => {
     }
   });
 
+
+  it("serializes completion and abort against concurrent part operations", async () => {
+    const registry = env.Chat.get(env.Chat.idFromName("__hp_registry_v1__"));
+    const session = {
+      key: "HPPHONE1/video_recordings/concurrency-test.bin",
+      uploadId: crypto.randomUUID(),
+      deviceId: "HPPHONE1",
+    };
+    const internal = (action: string) => registry.fetch(new Request(
+      `https://registry.internal/internal/media-upload-session/${action}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Internal-Worker": ADMIN_SECRET,
+        },
+        body: JSON.stringify(session),
+      },
+    ));
+
+    expect((await internal("register")).status).toBe(200);
+    expect((await internal("begin")).status).toBe(200);
+    expect((await internal("begin-complete")).status).toBe(409);
+    expect((await internal("begin-abort")).status).toBe(409);
+    expect((await internal("end")).status).toBe(200);
+
+    expect((await internal("begin-complete")).status).toBe(200);
+    expect((await internal("begin")).status).toBe(409);
+    expect((await internal("begin-abort")).status).toBe(409);
+    expect((await internal("end")).status).toBe(200);
+
+    expect((await internal("begin-abort")).status).toBe(200);
+    expect((await internal("begin")).status).toBe(409);
+    expect((await internal("finish")).status).toBe(200);
+  });
+
+
+  it("recovers an interrupted upload operation lease before abandoned-session cleanup", async () => {
+    const registry = env.Chat.get(env.Chat.idFromName("__hp_registry_v1__"));
+    const bucket = (env as unknown as { MEDIA_BUCKET: R2Bucket }).MEDIA_BUCKET;
+    const key = "HPPHONE1/video_recordings/lease-recovery-test.bin";
+    const upload = await bucket.createMultipartUpload(key);
+    const storageKey = `media-upload:${upload.uploadId}`;
+    const now = Date.now();
+
+    await runInDurableObject(registry, async (_instance, state) => {
+      await state.storage.put(storageKey, {
+        key,
+        uploadId: upload.uploadId,
+        deviceId: "HPPHONE1",
+        createdAt: now - 10_000,
+        lastActivityAt: now - 5_000,
+        inFlight: 1,
+        inFlightUntil: now + 60 * 60 * 1000,
+        status: "active",
+      });
+      await state.storage.setAlarm(now + 60_000);
+    });
+
+    expect(await runDurableObjectAlarm(registry)).toBe(true);
+    await runInDurableObject(registry, async (_instance, state) => {
+      const active = await state.storage.get<{ inFlight: number }>(storageKey);
+      expect(active?.inFlight).toBe(1);
+      await state.storage.put(storageKey, {
+        ...active,
+        inFlight: 1,
+        inFlightUntil: Date.now() - 1,
+      });
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+
+    expect(await runDurableObjectAlarm(registry)).toBe(true);
+    await runInDurableObject(registry, async (_instance, state) => {
+      const recovered = await state.storage.get<{
+        inFlight: number; inFlightUntil: number; status: string;
+      }>(storageKey);
+      expect(recovered).toMatchObject({
+        inFlight: 0,
+        inFlightUntil: 0,
+        status: "active",
+      });
+    });
+
+    await runInDurableObject(registry, async (_instance, state) => {
+      const current = await state.storage.get<Record<string, unknown>>(storageKey);
+      await state.storage.put(storageKey, {
+        ...current,
+        lastActivityAt: Date.now() - 6 * 24 * 60 * 60 * 1000 - 1,
+      });
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+
+    expect(await runDurableObjectAlarm(registry)).toBe(true);
+    await runInDurableObject(registry, async (_instance, state) => {
+      expect(await state.storage.get(storageKey)).toBeUndefined();
+    });
+  });
+
 });
