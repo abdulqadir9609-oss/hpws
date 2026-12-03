@@ -325,7 +325,7 @@ function App() {
         const requestId = crypto.randomUUID();
         cameraRequestId.current = requestId;
         setCameraStatus("requesting");
-        setCameraMessage("Request sent. The phone user must open the app and approve camera access.");
+        setCameraMessage("Request sent to the selected phone. If Android allows the camera service to start in the background, the phone can respond without bringing the app to the foreground; otherwise, the phone user may need to open the app and approve access.");
         socket.send(JSON.stringify({ type: "camera-start", requestId }));
       };
       socket.onmessage = async (event) => {
@@ -339,7 +339,11 @@ function App() {
             if (cameraStopRequested.current && !["stopped", "denied", "error", "unsupported"].includes(status)) return;
             setCameraStatus(status);
             const descriptions: Record<string, string> = {
-              "consent-required": "Open the target phone and approve camera access. No video is sent before approval.",
+              "consent-required": "Camera approval is required on the target phone. No video is sent before approval.",
+              "permission-required": "Camera permission is not granted. The phone user must grant it in Android settings or the app before streaming can start.",
+              "background-restricted": "Android blocked the camera service from starting in the background. Open the phone app and retry; Android does not allow this restriction to be bypassed.",
+              "service-not-running": "The phone is not running an eligible camera foreground service. Open the phone app and start an approved camera session.",
+              "camera-busy": "The phone camera is currently in use by another app or service. Close that camera session and retry.",
               started: "Camera approved. Establishing the video-only connection…",
               stopped: "The phone camera stream has stopped.",
               denied: "Camera access was declined on the phone.",
@@ -680,7 +684,7 @@ function App() {
       <section className="hp-panel">
         <p className="hp-eyebrow">REMOTE CAMERA</p>
         <h2>Live phone camera</h2>
-        <p className="hp-muted">Select an authorized phone to request its rear camera. The phone user must open the app, grant camera permission, and approve the request. Video only; microphone audio is disabled.</p>
+        <p className="hp-muted">Request the selected phone’s rear camera, even when the Calculator app is minimized or no longer visible in recent apps. Background start is subject to Android foreground-service and camera restrictions; if Android blocks it, the phone user must open the app and approve access. Video only; microphone audio is disabled.</p>
         <label htmlFor="camera-device">Select phone</label>
         <select id="camera-device" value={cameraDeviceId} onChange={(event) => setCameraDeviceId(event.target.value)} disabled={["connecting", "requesting", "live", "stopping"].includes(cameraStatus)}>
           <option value="">Choose an authorized device</option>
