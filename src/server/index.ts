@@ -1182,6 +1182,8 @@ async function handleAdminMedia(request: Request, env: Env, url: URL): Promise<R
       category: object.key.split("/")[1] || "recordings",
       fileName: object.customMetadata?.originalFileName || object.key.split("/").pop() || "recording",
       contentType: object.httpMetadata?.contentType || "application/octet-stream",
+      verified: Number(object.customMetadata?.expectedSize) === object.size,
+      uploadStatus: Number(object.customMetadata?.expectedSize) === object.size ? "completed" : "verification_failed",
     }));
     return json({ media, truncated: listed.truncated });
   }
