@@ -927,6 +927,42 @@ describe("HPWS Device Registration and Security", () => {
   });
 
 
+  it("serializes completion and abort against concurrent part operations", async () => {
+    const registry = env.Chat.get(env.Chat.idFromName("__hp_registry_v1__"));
+    const session = {
+      key: "HPPHONE1/video_recordings/concurrency-test.bin",
+      uploadId: crypto.randomUUID(),
+      deviceId: "HPPHONE1",
+    };
+    const internal = (action: string) => registry.fetch(new Request(
+      `https://registry.internal/internal/media-upload-session/${action}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Internal-Worker": ADMIN_SECRET,
+        },
+        body: JSON.stringify(session),
+      },
+    ));
+
+    expect((await internal("register")).status).toBe(200);
+    expect((await internal("begin")).status).toBe(200);
+    expect((await internal("begin-complete")).status).toBe(409);
+    expect((await internal("begin-abort")).status).toBe(409);
+    expect((await internal("end")).status).toBe(200);
+
+    expect((await internal("begin-complete")).status).toBe(200);
+    expect((await internal("begin")).status).toBe(409);
+    expect((await internal("begin-abort")).status).toBe(409);
+    expect((await internal("end")).status).toBe(200);
+
+    expect((await internal("begin-abort")).status).toBe(200);
+    expect((await internal("begin")).status).toBe(409);
+    expect((await internal("finish")).status).toBe(200);
+  });
+
+
   it("recovers an interrupted upload operation lease before abandoned-session cleanup", async () => {
     const registry = env.Chat.get(env.Chat.idFromName("__hp_registry_v1__"));
     const bucket = (env as unknown as { MEDIA_BUCKET: R2Bucket }).MEDIA_BUCKET;
