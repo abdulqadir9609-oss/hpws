@@ -198,7 +198,7 @@ export class Chat extends DurableObject<Env> {
         session.status === "aborting"
           ? Date.now() + 60_000
           : session.inFlight > 0
-            ? Math.max(session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS, session.inFlightUntil || 0)
+            ? Math.min(session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS, session.inFlightUntil || 0)
             : session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS
       ),
     ];
