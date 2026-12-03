@@ -63,6 +63,18 @@ export function validateSignalingMessage(value: unknown): Record<string, unknown
     return { type: data.type, requestId: data.requestId };
   }
 
+  if (data.type === "screen-frame-chunk") {
+    if (
+      (data.kind !== "SCREENSHOT" && data.kind !== "FRAME") ||
+      typeof data.id !== "string" || !/^[0-9]{10,24}$/.test(data.id) ||
+      typeof data.index !== "number" || !Number.isInteger(data.index) || data.index < 0 || data.index > 4095 ||
+      typeof data.count !== "number" || !Number.isInteger(data.count) || data.count < 1 || data.count > 4096 ||
+      data.index >= data.count ||
+      typeof data.data !== "string" || data.data.length < 1 || data.data.length > 8_000 ||
+      !/^[A-Za-z0-9+/=]+$/.test(data.data)
+    ) return null;
+    return { type: "screen-frame-chunk", kind: data.kind, id: data.id, index: data.index, count: data.count, data: data.data };
+  }
   if (data.type === "screen-share-status") {
     const allowed = ["consent-required", "started", "stopped", "denied", "unsupported", "error"];
     if (
