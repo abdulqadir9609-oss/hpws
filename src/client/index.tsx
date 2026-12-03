@@ -26,6 +26,8 @@ type MediaItem = {
   category: string;
   fileName: string;
   contentType: string;
+  verified?: boolean;
+  uploadStatus?: string;
 };
 
 const API_BASE = "";
@@ -636,7 +638,8 @@ function App() {
                   <button className="hp-button hp-danger" disabled={busy} onClick={() => void decide(item.installId, "reject")}>Reject</button>
                 </div>
               </article>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -704,12 +707,23 @@ function App() {
         )}
         {mediaItems.filter((item) => mediaCategory === "all" || item.category === mediaCategory).length > 0 && (
           <div className="hp-list">
-            {mediaItems.filter((item) => mediaCategory === "all" || item.category === mediaCategory).map((item) => (
+            {mediaItems.filter((item) => mediaCategory === "all" || item.category === mediaCategory).map((item) => {
+              const possibleDuplicates = mediaItems.filter((other) =>
+                other.key !== item.key &&
+                other.category === item.category &&
+                other.fileName.toLowerCase() === item.fileName.toLowerCase() &&
+                other.size === item.size
+              );
+              return (
               <article className="hp-device" key={item.key}>
                 <div className="hp-device-main">
                   <strong>{item.fileName}</strong>
                   <span>{item.category.replaceAll("_", " ")} · {formatBytes(item.size)}</span>
                   <span>Uploaded: {dateLabel(Date.parse(item.uploadedAt))}</span>
+                  <span role="status">{item.verified ? "Upload verified" : "Verification unavailable — keep the phone copy"}</span>
+                  {possibleDuplicates.length > 0 && (
+                    <span role="status">Possible duplicate: {possibleDuplicates.length} matching file(s) by category, name and size. Review before deleting.</span>
+                  )}
                 </div>
                 <div className="hp-actions">
                   {(item.contentType.startsWith("audio/") || item.contentType.startsWith("video/")) && (
