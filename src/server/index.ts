@@ -44,10 +44,13 @@ type MediaUploadSession = {
   createdAt: number;
   lastActivityAt: number;
   inFlight: number;
+  inFlightUntil: number;
   status: "active" | "aborting";
 };
 
 const MEDIA_UPLOAD_IDLE_TTL_MS = 6 * 24 * 60 * 60 * 1000;
+// Recover operations whose Worker request was terminated before its finally block ran.
+const MEDIA_UPLOAD_OPERATION_LEASE_MS = 60 * 60 * 1000;
 
 const encoder = new TextEncoder();
 
@@ -194,7 +197,9 @@ export class Chat extends DurableObject<Env> {
       ...Array.from(uploadSessions.values(), (session) =>
         session.status === "aborting"
           ? Date.now() + 60_000
-          : session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS
+          : session.inFlight > 0
+            ? Math.max(session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS, session.inFlightUntil || 0)
+            : session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS
       ),
     ];
 
@@ -252,16 +257,22 @@ export class Chat extends DurableObject<Env> {
     });
 
     for (const [sessionStorageKey, session] of uploadSessions) {
-      if (session.inFlight > 0) continue;
+      const leaseActive = session.inFlight > 0 && (session.inFlightUntil || 0) > now;
+      if (leaseActive) continue;
       if (session.status !== "aborting" &&
           session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS > now) continue;
 
       const claimed = await this.ctx.storage.transaction(async (txn) => {
         const current = await txn.get<MediaUploadSession>(sessionStorageKey);
-        if (!current || current.inFlight > 0) return false;
+        if (!current) return false;
+        const currentLeaseActive = current.inFlight > 0 &&
+          (current.inFlightUntil || 0) > Date.now();
+        if (currentLeaseActive) return false;
         if (current.status !== "aborting" &&
             current.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS > Date.now()) return false;
-        await txn.put(sessionStorageKey, { ...current, status: "aborting" });
+        await txn.put(sessionStorageKey, {
+          ...current, status: "aborting", inFlight: 0, inFlightUntil: 0,
+        });
         return true;
       });
       if (!claimed) continue;
@@ -279,6 +290,7 @@ export class Chat extends DurableObject<Env> {
           status: "active",
           lastActivityAt: Date.now() - MEDIA_UPLOAD_IDLE_TTL_MS + 60 * 60 * 1000,
           inFlight: 0,
+          inFlightUntil: 0,
         } satisfies MediaUploadSession);
       }
     }
@@ -337,6 +349,7 @@ export class Chat extends DurableObject<Env> {
           createdAt: now,
           lastActivityAt: now,
           inFlight: 0,
+          inFlightUntil: 0,
           status: "active",
         };
         await this.ctx.storage.put(storageKey, session);
@@ -351,6 +364,7 @@ export class Chat extends DurableObject<Env> {
           await txn.put(storageKey, {
             ...session,
             inFlight: session.inFlight + 1,
+            inFlightUntil: now + MEDIA_UPLOAD_OPERATION_LEASE_MS,
             lastActivityAt: now,
           } satisfies MediaUploadSession);
           return true;
@@ -364,6 +378,7 @@ export class Chat extends DurableObject<Env> {
           await txn.put(storageKey, {
             ...session,
             inFlight: Math.max(0, session.inFlight - 1),
+            inFlightUntil: session.inFlight > 1 ? session.inFlightUntil : 0,
             lastActivityAt: Date.now(),
           } satisfies MediaUploadSession);
         });
