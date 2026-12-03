@@ -929,7 +929,7 @@ describe("HPWS Device Registration and Security", () => {
 
   it("recovers an interrupted upload operation lease before abandoned-session cleanup", async () => {
     const registry = env.Chat.get(env.Chat.idFromName("__hp_registry_v1__"));
-    const bucket = env.MEDIA_BUCKET;
+    const bucket = (env as unknown as { MEDIA_BUCKET: R2Bucket }).MEDIA_BUCKET;
     const key = "HPPHONE1/video_recordings/lease-recovery-test.bin";
     const upload = await bucket.createMultipartUpload(key);
     const storageKey = `media-upload:${upload.uploadId}`;
