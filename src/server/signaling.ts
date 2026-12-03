@@ -68,7 +68,7 @@ export function validateSignalingMessage(value: unknown): Record<string, unknown
       (data.kind !== "SCREENSHOT" && data.kind !== "FRAME") ||
       typeof data.id !== "string" || !/^[0-9]{10,24}$/.test(data.id) ||
       typeof data.index !== "number" || !Number.isInteger(data.index) || data.index < 0 || data.index > 4095 ||
-      typeof data.count !== "number" || !Number.isInteger(data.count) || data.count < 1 || data.count > 4096 ||
+      typeof data.count !== "number" || !Number.isInteger(data.count) || data.count < 1 || data.count > 256 ||
       data.index >= data.count ||
       typeof data.data !== "string" || data.data.length < 1 || data.data.length > 8_000 ||
       !/^[A-Za-z0-9+/=]+$/.test(data.data)
