@@ -943,10 +943,22 @@ describe("HPWS Device Registration and Security", () => {
         createdAt: now - 10_000,
         lastActivityAt: now - 5_000,
         inFlight: 1,
-        inFlightUntil: now - 1,
+        inFlightUntil: now + 60 * 60 * 1000,
         status: "active",
       });
       await state.storage.setAlarm(now + 60_000);
+    });
+
+    expect(await runDurableObjectAlarm(registry)).toBe(true);
+    await runInDurableObject(registry, async (_instance, state) => {
+      const active = await state.storage.get<{ inFlight: number }>(storageKey);
+      expect(active?.inFlight).toBe(1);
+      await state.storage.put(storageKey, {
+        ...active,
+        inFlight: 1,
+        inFlightUntil: Date.now() - 1,
+      });
+      await state.storage.setAlarm(Date.now() + 60_000);
     });
 
     expect(await runDurableObjectAlarm(registry)).toBe(true);
