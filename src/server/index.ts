@@ -45,7 +45,7 @@ type MediaUploadSession = {
   lastActivityAt: number;
   inFlight: number;
   inFlightUntil: number;
-  status: "active" | "aborting";
+  status: "active" | "completing" | "aborting";
 };
 
 const MEDIA_UPLOAD_IDLE_TTL_MS = 6 * 24 * 60 * 60 * 1000;
@@ -260,7 +260,8 @@ export class Chat extends DurableObject<Env> {
       const leaseActive = session.inFlight > 0 && (session.inFlightUntil || 0) > now;
       if (leaseActive) continue;
       if (session.status !== "aborting" &&
-          session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS > now) continue;
+          session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS > now &&
+          !(session.inFlight > 0 && (session.inFlightUntil || 0) <= now)) continue;
 
       const claimed = await this.ctx.storage.transaction(async (txn) => {
         const current = await txn.get<MediaUploadSession>(sessionStorageKey);
@@ -273,6 +274,7 @@ export class Chat extends DurableObject<Env> {
           if (current.inFlight > 0 || current.inFlightUntil) {
             await txn.put(sessionStorageKey, {
               ...current, inFlight: 0, inFlightUntil: 0,
+              status: current.status === "completing" ? "active" : current.status,
             });
           }
           return false;
@@ -363,13 +365,16 @@ export class Chat extends DurableObject<Env> {
         await this.scheduleMaintenanceAlarm();
         return json({ ok: true });
       }
-      if (action === "begin") {
+      if (action === "begin" || action === "begin-complete" || action === "begin-abort") {
         const accepted = await this.ctx.storage.transaction(async (txn) => {
           const session = await txn.get<MediaUploadSession>(storageKey);
-          if (!session || session.status !== "active" ||
-              session.key !== body.key || session.deviceId !== body.deviceId) return false;
+          if (!session || session.key !== body.key || session.deviceId !== body.deviceId) return false;
+          if (action === "begin" && session.status !== "active") return false;
+          if (action !== "begin" && (session.status !== "active" || session.inFlight !== 0)) return false;
           await txn.put(storageKey, {
             ...session,
+            status: action === "begin-complete" ? "completing"
+              : action === "begin-abort" ? "aborting" : "active",
             inFlight: session.inFlight + 1,
             inFlightUntil: now + MEDIA_UPLOAD_OPERATION_LEASE_MS,
             lastActivityAt: now,
@@ -387,6 +392,8 @@ export class Chat extends DurableObject<Env> {
             ...session,
             inFlight: Math.max(0, session.inFlight - 1),
             inFlightUntil: session.inFlight > 1 ? session.inFlightUntil : 0,
+            status: session.status === "completing" || session.status === "aborting"
+              ? "active" : session.status,
             lastActivityAt: Date.now(),
           } satisfies MediaUploadSession);
         });
@@ -1436,7 +1443,7 @@ function mediaCorsHeaders(): HeadersInit {
 
 async function updateMediaUploadSession(
   env: Env,
-  action: "register" | "begin" | "end" | "finish",
+  action: "register" | "begin" | "begin-complete" | "begin-abort" | "end" | "finish",
   session: { key: string; uploadId: string; deviceId: string },
 ): Promise<boolean> {
   const registry = env.Chat.get(env.Chat.idFromName("__hp_registry_v1__"));
@@ -1542,8 +1549,8 @@ async function handleMediaUpload(request: Request, env: Env, url: URL): Promise<
         parts.push({ partNumber: part.partNumber, etag: part.etag });
       }
       const session = { key, uploadId, deviceId: auth.deviceId };
-      if (!await updateMediaUploadSession(env, "begin", session)) {
-        return json({ error: "Upload session is missing, expired, or being cleaned up" }, 409);
+      if (!await updateMediaUploadSession(env, "begin-complete", session)) {
+        return json({ error: "Upload session is missing, busy, or being cleaned up" }, 409);
       }
       let object: R2Object;
       try {
@@ -1581,8 +1588,8 @@ async function handleMediaUpload(request: Request, env: Env, url: URL): Promise<
         return json({ error: "Invalid abort request" }, 400);
       }
       const session = { key, uploadId, deviceId: auth.deviceId };
-      if (!await updateMediaUploadSession(env, "begin", session)) {
-        return json({ error: "Upload session is missing, expired, or being cleaned up" }, 409);
+      if (!await updateMediaUploadSession(env, "begin-abort", session)) {
+        return json({ error: "Upload session is missing, busy, or being cleaned up" }, 409);
       }
       try {
         await env.MEDIA_BUCKET.resumeMultipartUpload(key, uploadId).abort();
