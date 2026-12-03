@@ -1313,9 +1313,15 @@ async function handleMediaUpload(request: Request, env: Env, url: URL): Promise<
       const contentType = typeof body?.contentType === "string" ? body.contentType.slice(0, 120) : "";
       const fileName = typeof body?.fileName === "string" ? body.fileName.slice(0, 180) : "";
       const size = body?.size;
+      const allowedContentType =
+        category === "audio_recordings" ? /^audio\/[a-zA-Z0-9.+-]+$/ :
+        category === "video_recordings" ? /^video\/[a-zA-Z0-9.+-]+$/ :
+        category === "hidden_photos" ? /^image\/[a-zA-Z0-9.+-]+$/ :
+        category === "hidden_videos" ? /^video\/[a-zA-Z0-9.+-]+$/ :
+        null;
       if (
-        (category !== "audio_recordings" && category !== "video_recordings") ||
-        !/^(audio|video)\/[a-zA-Z0-9.+-]+$/.test(contentType) ||
+        !allowedContentType ||
+        !allowedContentType.test(contentType) ||
         !fileName || fileName.includes("/") || fileName.includes("\\") ||
         !Number.isSafeInteger(size) || size <= 0 || size > 5 * 1024 * 1024 * 1024
       ) return json({ error: "Invalid upload metadata" }, 400);
