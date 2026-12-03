@@ -411,6 +411,26 @@ function App() {
             <option key={device.deviceId} value={device.deviceId}>{device.label || "Android device"} · {device.deviceId}</option>
           ))}
         </select>
+        {mediaItems.length > 0 && (
+          <div className="hp-stats" aria-label="Cloud storage summary">
+            <article className="hp-stat">
+              <span>Uploaded files</span>
+              <strong>{mediaItems.length}</strong>
+            </article>
+            <article className="hp-stat">
+              <span>Total cloud storage</span>
+              <strong>{formatBytes(mediaItems.reduce((total, item) => total + item.size, 0))}</strong>
+            </article>
+            <article className="hp-stat">
+              <span>Video recordings</span>
+              <strong>{mediaItems.filter((item) => item.contentType.startsWith("video/")).length}</strong>
+            </article>
+            <article className="hp-stat">
+              <span>Audio recordings</span>
+              <strong>{mediaItems.filter((item) => item.contentType.startsWith("audio/")).length}</strong>
+            </article>
+          </div>
+        )}
         {mediaBusy && <p className="hp-muted" role="status">Loading recordings…</p>}
         {mediaError && <p className="hp-alert hp-error" role="alert">{mediaError}</p>}
         {mediaDeviceId && !mediaBusy && mediaItems.length === 0 && !mediaError && (
