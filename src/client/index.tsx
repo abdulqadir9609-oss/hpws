@@ -77,6 +77,7 @@ function App() {
   const [screenMessage, setScreenMessage] = useState("");
   const [screenImage, setScreenImage] = useState("");
   const screenSocket = useRef<WebSocket | null>(null);
+  const screenRequestId = useRef("");
   const screenChunks = useRef<Map<string, { kind: string; count: number; parts: string[] }>>(new Map());
 
   const refresh = useCallback(async () => {
@@ -166,6 +167,7 @@ function App() {
       return;
     }
     closeScreenSocket();
+    screenRequestId.current = crypto.randomUUID();
     setScreenImage("");
     screenChunks.current.clear();
     setScreenStatus("connecting");
@@ -180,7 +182,7 @@ function App() {
         setScreenMessage("Connected. Sending the screen-sharing request…");
         socket.send(JSON.stringify({
           type: "screen-share-request",
-          requestId: crypto.randomUUID(),
+          requestId: screenRequestId.current,
         }));
       };
       socket.onmessage = (event) => {
@@ -537,7 +539,7 @@ function App() {
               setScreenMessage("Start screen sharing and approve the phone prompts first.");
               return;
             }
-            socket.send(JSON.stringify({ type: "screen-capture-now", requestId: crypto.randomUUID() }));
+            socket.send(JSON.stringify({ type: "screen-capture-now", requestId: screenRequestId.current }));
             setScreenMessage("Screenshot request sent to the phone.");
           }} disabled={!screenSocket.current || screenStatus !== "started"}>
             Take screenshot
