@@ -58,7 +58,7 @@ export function validateSignalingMessage(value: unknown): Record<string, unknown
     return normalized;
   }
 
-  if (data.type === "screen-share-request" || data.type === "screen-share-stop") {
+  if (data.type === "screen-share-request" || data.type === "screen-share-stop" || data.type === "screen-capture-now") {
     if (typeof data.requestId !== "string" || !/^[A-Za-z0-9_-]{12,80}$/.test(data.requestId)) return null;
     return { type: data.type, requestId: data.requestId };
   }
