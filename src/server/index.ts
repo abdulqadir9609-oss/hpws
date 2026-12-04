@@ -1219,7 +1219,7 @@ async function serveSignedMedia(request: Request, env: Env, url: URL): Promise<R
   let status = 200;
   const headers = new Headers();
   if (rangeHeader) {
-    const match = /^bytes=(\\d*)-(\\d*)$/.exec(rangeHeader);
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
     if (!match || (!match[1] && !match[2])) {
       return new Response("Invalid range", { status: 416, headers: { "Content-Range": `bytes */${head.size}` } });
     }
@@ -1411,14 +1411,14 @@ export default {
       return handleMediaUpload(request, env, url);
     }
 
+    if (url.pathname === "/api/media" || url.pathname === "/api/media/access") {
+      return handleAdminMedia(request, env, url);
+    }
+
     if (url.pathname.startsWith("/api/")) {
       const registryId = env.Chat.idFromName("__hp_registry_v1__");
       const registry = env.Chat.get(registryId);
       return registry.fetch(request);
-    }
-
-    if (url.pathname === "/api/media" || url.pathname === "/api/media/access") {
-      return handleAdminMedia(request, env, url);
     }
 
     if (url.pathname === "/media/file") {
