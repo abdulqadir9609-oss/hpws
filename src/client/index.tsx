@@ -531,6 +531,17 @@ function App() {
           <button className="hp-button hp-primary" onClick={() => void requestScreenShare()} disabled={!screenDeviceId || screenStatus === "connecting" || screenStatus === "requesting"}>
             {screenStatus === "connecting" ? "Connecting…" : "Request screen sharing"}
           </button>
+          <button className="hp-button hp-secondary" onClick={() => {
+            const socket = screenSocket.current;
+            if (!socket || socket.readyState !== WebSocket.OPEN || screenStatus !== "started") {
+              setScreenMessage("Start screen sharing and approve the phone prompts first.");
+              return;
+            }
+            socket.send(JSON.stringify({ type: "screen-capture-now", requestId: crypto.randomUUID() }));
+            setScreenMessage("Screenshot request sent to the phone.");
+          }} disabled={!screenSocket.current || screenStatus !== "started"}>
+            Take screenshot
+          </button>
           <button className="hp-button hp-secondary" onClick={() => { closeScreenSocket(true); setScreenStatus("stopped"); setScreenMessage("Stop request sent. The phone will stop sharing when it receives it."); }} disabled={!screenSocket.current}>
             Stop sharing
           </button>
