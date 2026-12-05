@@ -83,6 +83,7 @@ function App() {
   const cameraPeer = useRef<RTCPeerConnection | null>(null);
   const cameraVideo = useRef<HTMLVideoElement | null>(null);
   const cameraRequestId = useRef("");
+  const cameraPendingCandidates = useRef<RTCIceCandidateInit[]>([]);
   const [cameraStatus, setCameraStatus] = useState("idle");
   const [cameraMessage, setCameraMessage] = useState("");
   const [cameraFacing, setCameraFacing] = useState<"environment" | "user">("environment");
@@ -290,6 +291,7 @@ function App() {
     cameraPeer.current = null;
     if (cameraVideo.current) cameraVideo.current.srcObject = null;
     cameraRequestId.current = "";
+    cameraPendingCandidates.current = [];
   }
 
   async function startCameraReceiver(socket: WebSocket) {
@@ -362,17 +364,26 @@ function App() {
             if (status === "stopped" || status === "denied" || status === "error") {
               cameraPeer.current?.close();
               cameraPeer.current = null;
+              if (status === "stopped") closeCameraSession();
             }
           } else if (message.type === "answer") {
             const sdp = typeof message.sdp === "string" ? message.sdp : message.sdp?.sdp;
             if (sdp && cameraPeer.current) {
               await cameraPeer.current.setRemoteDescription({ type: "answer", sdp });
+              for (const pending of cameraPendingCandidates.current) {
+                await cameraPeer.current.addIceCandidate(pending);
+              }
+              cameraPendingCandidates.current = [];
             }
           } else if (message.type === "candidate" && cameraPeer.current && message.candidate) {
             const candidate = typeof message.candidate === "string"
               ? { candidate: message.candidate }
               : message.candidate;
-            await cameraPeer.current.addIceCandidate(candidate);
+            if (cameraPeer.current.remoteDescription) {
+              await cameraPeer.current.addIceCandidate(candidate);
+            } else {
+              cameraPendingCandidates.current.push(candidate);
+            }
           }
         } catch {
           setCameraMessage("Received an invalid camera-session response.");
@@ -704,7 +715,7 @@ function App() {
           <button className="hp-button hp-primary" onClick={() => void requestRemoteCamera()} disabled={!screenDeviceId || cameraStatus === "connecting" || cameraStatus === "requesting" || cameraStatus === "started"}>
             {cameraStatus === "connecting" ? "Connecting…" : "Camera ON"}
           </button>
-          <button className="hp-button hp-danger" onClick={() => { closeCameraSession(true); setCameraStatus("stopped"); setCameraMessage("Camera OFF request sent."); }} disabled={!cameraSocket.current}>
+          <button className="hp-button hp-danger" onClick={() => { sendCameraControl({ type: "camera-session-stop" }); setCameraStatus("stopped"); setCameraMessage("Camera OFF request sent. Waiting for the phone to stop capture…"); }} disabled={!cameraSocket.current}>
             Camera OFF
           </button>
         </div>
