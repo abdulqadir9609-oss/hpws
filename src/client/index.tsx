@@ -76,6 +76,8 @@ function App() {
   const [screenStatus, setScreenStatus] = useState("idle");
   const [screenMessage, setScreenMessage] = useState("");
   const screenSocket = useRef<WebSocket | null>(null);
+  const mediaListCache = useRef(new Map<string, { expiresAt: number; media: MediaItem[] }>());
+  const mediaListRequests = useRef(new Map<string, Promise<MediaItem[]>>());
 
   const refresh = useCallback(async () => {
     if (!token) return;
@@ -107,17 +109,39 @@ function App() {
     return () => window.clearInterval(timer);
   }, [token, refresh]);
 
-  async function loadMedia(deviceId: string) {
+  async function loadMedia(deviceId: string, forceRefresh = false) {
     if (!deviceId) return;
     setMediaBusy(true);
     setMediaError("");
     setPlayingMedia(null);
+    setMediaDeviceId(deviceId);
     try {
-      const result = await api<{ media: MediaItem[] }>(
-        `media?deviceId=${encodeURIComponent(deviceId)}`, token,
-      );
-      setMediaItems(result.media || []);
-      setMediaDeviceId(deviceId);
+      const cached = mediaListCache.current.get(deviceId);
+      if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+        setMediaItems(cached.media);
+        return;
+      }
+
+      let request = mediaListRequests.current.get(deviceId);
+      if (!request || forceRefresh) {
+        request = api<{ media: MediaItem[] }>(
+          `media?deviceId=${encodeURIComponent(deviceId)}`, token,
+        ).then((result) => {
+          const media = result.media || [];
+          mediaListCache.current.set(deviceId, {
+            media,
+            expiresAt: Date.now() + 60_000,
+          });
+          return media;
+        }).finally(() => {
+          if (mediaListRequests.current.get(deviceId) === request) {
+            mediaListRequests.current.delete(deviceId);
+          }
+        });
+        mediaListRequests.current.set(deviceId, request);
+      }
+
+      setMediaItems(await request);
     } catch (err) {
       setMediaError(err instanceof Error ? err.message : "Unable to load recordings");
       setMediaItems([]);
@@ -401,7 +425,7 @@ function App() {
       <section className="hp-panel">
         <div className="hp-section-heading">
           <div><p className="hp-eyebrow">PRIVATE CLOUD STORAGE</p><h2>Recordings</h2></div>
-          <button className="hp-button hp-secondary" disabled={mediaBusy || !mediaDeviceId} onClick={() => void loadMedia(mediaDeviceId)}>Refresh recordings</button>
+          <button className="hp-button hp-secondary" disabled={mediaBusy || !mediaDeviceId} onClick={() => void loadMedia(mediaDeviceId, true)}>Refresh recordings</button>
         </div>
         <p className="hp-muted">Recordings are stored privately in Cloudflare R2 and can only be opened from an authenticated administrator session.</p>
         <label htmlFor="media-device">Select phone</label>
