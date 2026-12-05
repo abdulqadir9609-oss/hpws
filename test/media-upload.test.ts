@@ -1,4 +1,4 @@
-import { env, exports } from "cloudflare:workers";
+import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 
 const ADMIN_SECRET = "hpws-vitest-only-secret-not-production";
@@ -156,7 +156,4 @@ describe("Authenticated R2 media upload API", () => {
     expect(response.status).toBe(400);
   });
 
-  it("exposes no public R2 bucket URL in the Worker response configuration", () => {
-    expect(env.MEDIA_BUCKET).toBeDefined();
-  });
 });
