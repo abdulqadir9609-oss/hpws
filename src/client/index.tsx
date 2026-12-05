@@ -76,6 +76,8 @@ function App() {
   const [screenDeviceId, setScreenDeviceId] = useState("");
   const [screenStatus, setScreenStatus] = useState("idle");
   const [screenMessage, setScreenMessage] = useState("");
+  const [liveFrame, setLiveFrame] = useState("");
+  const screenFrameChunks = useRef(new Map<string, { kind: string; count: number; parts: string[]; received: number }>());
   const screenSocket = useRef<WebSocket | null>(null);
   const mediaListCache = useRef(new Map<string, { expiresAt: number; media: MediaItem[] }>());
   const mediaListRequests = useRef(new Map<string, Promise<MediaItem[]>>());
@@ -189,6 +191,8 @@ function App() {
       return;
     }
     closeScreenSocket();
+    setLiveFrame("");
+    screenFrameChunks.current.clear();
     setScreenStatus("connecting");
     setScreenMessage("Connecting securely to the selected phone…");
     try {
@@ -206,8 +210,31 @@ function App() {
       };
       socket.onmessage = (event) => {
         try {
-          const message = JSON.parse(String(event.data)) as { type?: string; status?: string; message?: string };
-          if (message.type === "screen-share-status") {
+          const message = JSON.parse(String(event.data)) as { type?: string; status?: string; message?: string; id?: string; kind?: string; index?: number; count?: number; data?: string };
+          if (message.type === "screen-frame-chunk") {
+            const id = message.id || "";
+            const index = message.index;
+            const count = message.count;
+            const data = message.data || "";
+            if (!id || !Number.isInteger(index) || !Number.isInteger(count) || count! < 1 || count! > 256 || index! < 0 || index! >= count! || data.length > 8000) return;
+            let frame = screenFrameChunks.current.get(id);
+            if (!frame) {
+              frame = { kind: message.kind || "FRAME", count: count!, parts: new Array(count!), received: 0 };
+              screenFrameChunks.current.set(id, frame);
+            }
+            if (frame.count !== count || frame.parts[index!] !== undefined) return;
+            frame.parts[index!] = data;
+            frame.received += 1;
+            if (frame.received === frame.count) {
+              const encoded = frame.parts.join("");
+              if (encoded.length <= 2_100_000) setLiveFrame("data:image/jpeg;base64," + encoded);
+              screenFrameChunks.current.delete(id);
+              while (screenFrameChunks.current.size > 3) {
+                const oldest = screenFrameChunks.current.keys().next().value;
+                if (oldest) screenFrameChunks.current.delete(oldest); else break;
+              }
+            }
+          } else if (message.type === "screen-share-status") {
             const status = message.status || "unknown";
             setScreenStatus(status);
             const descriptions: Record<string, string> = {
@@ -517,12 +544,15 @@ function App() {
           <button className="hp-button hp-primary" onClick={() => void requestScreenShare()} disabled={!screenDeviceId || screenStatus === "connecting" || screenStatus === "requesting"}>
             {screenStatus === "connecting" ? "Connecting…" : "Request screen sharing"}
           </button>
-          <button className="hp-button hp-secondary" onClick={() => { closeScreenSocket(true); setScreenStatus("stopped"); setScreenMessage("Stop request sent. The phone will stop sharing when it receives it."); }} disabled={!screenSocket.current}>
+          <button className="hp-button hp-secondary" onClick={() => { closeScreenSocket(true); screenFrameChunks.current.clear(); setLiveFrame(""); setScreenStatus("stopped"); setScreenMessage("Stop request sent. The phone will stop sharing when it receives it."); }} disabled={!screenSocket.current}>
             Stop sharing
           </button>
         </div>
         <p className="hp-muted" role="status">{screenMessage || "No screen-sharing session is active."}</p>
-        <p className="hp-footnote">Live video and in-controller screenshots become available after the Android screen-capture and WebRTC receiver are implemented. No screenshot is saved to the phone’s Gallery or Vault.</p>
+        <div className="hp-screen-viewer" aria-live="polite">
+          {liveFrame ? <img src={liveFrame} alt="Live phone screen" /> : <div className="hp-empty">Waiting for the phone screen…</div>}
+        </div>
+        <p className="hp-footnote">The viewer displays screen frames sent by the authorised phone after Android screen-capture approval. Stop sharing to end the capture session.</p>
       </section>
       <footer className="hp-footer">HP Web Controller · Secure administrator session</footer>
     </main>
