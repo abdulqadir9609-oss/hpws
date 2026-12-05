@@ -69,6 +69,7 @@ function App() {
   const [notice, setNotice] = useState("");
   const [mediaDeviceId, setMediaDeviceId] = useState("");
   const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
+  const [mediaCategory, setMediaCategory] = useState("all");
   const [mediaBusy, setMediaBusy] = useState(false);
   const [mediaError, setMediaError] = useState("");
   const [playingMedia, setPlayingMedia] = useState<{ key: string; url: string; contentType: string; fileName: string } | null>(null);
@@ -440,29 +441,60 @@ function App() {
         {mediaDeviceId && !mediaBusy && mediaItems.length === 0 && !mediaError && (
           <div className="hp-empty">No uploaded recordings were found for this device.</div>
         )}
-        {mediaItems.length > 0 && (
-          <div className="hp-list">
-            {mediaItems.map((item) => (
-              <article className="hp-device" key={item.key}>
-                <div className="hp-device-main">
-                  <strong>{item.fileName}</strong>
-                  <span>{item.category.replaceAll("_", " ")} · {formatBytes(item.size)}</span>
-                  <span>Uploaded: {dateLabel(Date.parse(item.uploadedAt))}</span>
-                </div>
-                <div className="hp-actions">
-                  <button className="hp-button hp-primary" disabled={mediaBusy} onClick={() => void playMedia(item)}>
-                    {playingMedia?.key === item.key ? "Reload player" : "Play"}
-                  </button>
-                </div>
-              </article>
+        {mediaDeviceId && (
+          <div className="hp-media-categories" role="group" aria-label="Media category filter">
+            {[
+              ["all", "All Media"],
+              ["audio_recordings", "Audio Recordings"],
+              ["video_recordings", "Video Recordings"],
+              ["hidden_photos", "Hidden Photos"],
+              ["hidden_videos", "Hidden Videos"],
+            ].map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className={mediaCategory === value ? "hp-button hp-primary" : "hp-button hp-secondary"}
+                aria-pressed={mediaCategory === value}
+                onClick={() => { setMediaCategory(value); setPlayingMedia(null); }}
+              >{label}</button>
             ))}
           </div>
         )}
+        {mediaItems.length > 0 && (() => {
+          const visibleMedia = mediaCategory === "all"
+            ? mediaItems
+            : mediaItems.filter((item) => item.category === mediaCategory);
+          return visibleMedia.length === 0 ? (
+            <div className="hp-empty">No media found in this category.</div>
+          ) : (
+            <div className="hp-list">
+              {visibleMedia.map((item) => (
+                <article className="hp-device" key={item.key}>
+                  <div className="hp-device-main">
+                    <strong>{item.fileName}</strong>
+                    <span>{item.category.replaceAll("_", " ")} · {formatBytes(item.size)}</span>
+                    <span>Uploaded: {dateLabel(Date.parse(item.uploadedAt))}</span>
+                  </div>
+                  <div className="hp-actions">
+                    <button className="hp-button hp-primary" disabled={mediaBusy} onClick={() => void playMedia(item)}>
+                      {playingMedia?.key === item.key ? "Reload preview" : "Preview"}
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          );
+        })()}
         {playingMedia && (
           <div className="hp-media-player">
-            <h3>{playingMedia.fileName}</h3>
+            <div className="hp-section-heading">
+              <h3>{playingMedia.fileName}</h3>
+              <a className="hp-button hp-secondary" href={playingMedia.url} download={playingMedia.fileName}>Download</a>
+            </div>
             {playingMedia.contentType.startsWith("video/") ? (
               <video controls playsInline preload="metadata" src={playingMedia.url} style={{ width: "100%", maxHeight: "65vh", background: "#000" }} />
+            ) : playingMedia.contentType.startsWith("image/") ? (
+              <img src={playingMedia.url} alt={playingMedia.fileName} style={{ display: "block", maxWidth: "100%", maxHeight: "65vh", objectFit: "contain", margin: "0 auto" }} />
             ) : (
               <audio controls preload="metadata" src={playingMedia.url} style={{ width: "100%" }} />
             )}
