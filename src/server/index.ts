@@ -1229,6 +1229,32 @@ export class Chat extends DurableObject<Env> {
       return;
     }
 
+    // Enforce signaling direction in addition to authenticated room pairing.
+    // Only the controller may request/control capture; only the phone may
+    // report capture status or send captured screen frames.
+    const controllerOnly = new Set([
+      "offer",
+      "screen-share-request",
+      "screen-share-stop",
+      "camera-session-request",
+      "camera-session-stop",
+      "camera-switch",
+      "camera-zoom",
+    ]);
+    const phoneOnly = new Set([
+      "answer",
+      "screen-frame-chunk",
+      "screen-share-status",
+      "camera-session-status",
+    ]);
+    if (
+      (controllerOnly.has(String(validated.type)) && sender.role !== "controller") ||
+      (phoneOnly.has(String(validated.type)) && sender.role !== "phone")
+    ) {
+      ws.close(1008, "Invalid signaling direction");
+      return;
+    }
+
     for (const peer of this.ctx.getWebSockets()) {
       if (peer === ws) continue;
 
