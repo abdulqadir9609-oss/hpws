@@ -58,6 +58,18 @@ export function validateSignalingMessage(value: unknown): Record<string, unknown
     return normalized;
   }
 
+  if (data.type === "screen-frame-chunk") {
+    if (
+      typeof data.kind !== "string" || !["FRAME", "SCREENSHOT"].includes(data.kind) ||
+      typeof data.id !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(data.id) ||
+      typeof data.index !== "number" || !Number.isInteger(data.index) || data.index < 0 || data.index > 255 ||
+      typeof data.count !== "number" || !Number.isInteger(data.count) || data.count < 1 || data.count > 256 ||
+      data.index >= data.count || typeof data.data !== "string" || data.data.length < 1 || data.data.length > 8000 ||
+      !/^[A-Za-z0-9+/=]+$/.test(data.data)
+    ) return null;
+    return { type: "screen-frame-chunk", kind: data.kind, id: data.id, index: data.index, count: data.count, data: data.data };
+  }
+
   if (data.type === "screen-share-request" || data.type === "screen-share-stop") {
     if (typeof data.requestId !== "string" || !/^[A-Za-z0-9_-]{12,80}$/.test(data.requestId)) return null;
     return { type: data.type, requestId: data.requestId };
