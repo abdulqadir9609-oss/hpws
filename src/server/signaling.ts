@@ -70,6 +70,51 @@ export function validateSignalingMessage(value: unknown): Record<string, unknown
     return { type: "screen-frame-chunk", kind: data.kind, id: data.id, index: data.index, count: data.count, data: data.data };
   }
 
+  if (data.type === "camera-session-request" || data.type === "camera-session-stop") {
+    if (typeof data.requestId !== "string" || !/^[A-Za-z0-9_-]{12,80}$/.test(data.requestId)) return null;
+    return { type: data.type, requestId: data.requestId };
+  }
+
+  if (data.type === "camera-switch") {
+    if (
+      typeof data.requestId !== "string" ||
+      !/^[A-Za-z0-9_-]{12,80}$/.test(data.requestId) ||
+      (data.facing !== "user" && data.facing !== "environment")
+    ) return null;
+    return { type: "camera-switch", requestId: data.requestId, facing: data.facing };
+  }
+
+  if (data.type === "camera-zoom") {
+    if (
+      typeof data.requestId !== "string" ||
+      !/^[A-Za-z0-9_-]{12,80}$/.test(data.requestId) ||
+      typeof data.zoom !== "number" ||
+      !Number.isFinite(data.zoom) ||
+      data.zoom < 1 ||
+      data.zoom > 10
+    ) return null;
+    return { type: "camera-zoom", requestId: data.requestId, zoom: data.zoom };
+  }
+
+  if (data.type === "camera-session-status") {
+    const allowed = ["consent-required", "started", "stopped", "denied", "unsupported", "error"];
+    if (
+      typeof data.requestId !== "string" ||
+      !/^[A-Za-z0-9_-]{12,80}$/.test(data.requestId) ||
+      typeof data.status !== "string" ||
+      !allowed.includes(data.status)
+    ) return null;
+    const normalized: Record<string, unknown> = {
+      type: "camera-session-status",
+      requestId: data.requestId,
+      status: data.status,
+    };
+    if (typeof data.message === "string") normalized.message = data.message.slice(0, 240);
+    if (typeof data.minZoom === "number" && Number.isFinite(data.minZoom)) normalized.minZoom = Math.max(1, Math.min(10, data.minZoom));
+    if (typeof data.maxZoom === "number" && Number.isFinite(data.maxZoom)) normalized.maxZoom = Math.max(1, Math.min(10, data.maxZoom));
+    return normalized;
+  }
+
   if (data.type === "screen-share-request" || data.type === "screen-share-stop") {
     if (typeof data.requestId !== "string" || !/^[A-Za-z0-9_-]{12,80}$/.test(data.requestId)) return null;
     return { type: data.type, requestId: data.requestId };
