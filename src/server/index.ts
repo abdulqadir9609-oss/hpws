@@ -4,6 +4,7 @@ import { DurableObject } from "cloudflare:workers";
 interface Env extends Cloudflare.Env {
   DEVICE_REGISTRATION_SECRET: string;
   ASSETS: Fetcher;
+  MEDIA_BUCKET: R2Bucket;
 }
 
 type PendingDevice = {
@@ -35,6 +36,21 @@ type AdminLoginRateLimit = {
   attempts: number;
   resetAt: number;
 };
+
+type MediaUploadSession = {
+  key: string;
+  uploadId: string;
+  deviceId: string;
+  createdAt: number;
+  lastActivityAt: number;
+  inFlight: number;
+  inFlightUntil: number;
+  status: "active" | "completing" | "aborting";
+};
+
+const MEDIA_UPLOAD_IDLE_TTL_MS = 6 * 24 * 60 * 60 * 1000;
+// Recover operations whose Worker request was terminated before its finally block ran.
+const MEDIA_UPLOAD_OPERATION_LEASE_MS = 60 * 60 * 1000;
 
 const encoder = new TextEncoder();
 
@@ -167,16 +183,24 @@ export class Chat extends DurableObject<Env> {
   // Durable Objects have one alarm, so revocation retries and expired-ticket
   // cleanup share a single schedule.
   private async scheduleMaintenanceAlarm(): Promise<void> {
-    const [retries, tickets, loginLimits] = await Promise.all([
+    const [retries, tickets, loginLimits, uploadSessions] = await Promise.all([
       this.ctx.storage.list<RevokeRetry>({ prefix: "revoke-pending:" }),
       this.ctx.storage.list<{ expiresAt: number }>({ prefix: "ws-ticket:" }),
       this.ctx.storage.list<AdminLoginRateLimit>({ prefix: "admin-login:" }),
+      this.ctx.storage.list<MediaUploadSession>({ prefix: "media-upload:" }),
     ]);
 
     const deadlines = [
       ...Array.from(retries.values(), (task) => task.nextAttemptAt),
       ...Array.from(tickets.values(), (ticket) => ticket.expiresAt),
       ...Array.from(loginLimits.values(), (limit) => limit.resetAt),
+      ...Array.from(uploadSessions.values(), (session) =>
+        session.status === "aborting" && session.inFlight === 0
+          ? Date.now() + 60_000
+          : session.inFlight > 0
+            ? Math.min(session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS, session.inFlightUntil || 0)
+            : session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS
+      ),
     ];
 
     if (deadlines.length === 0) {
@@ -228,6 +252,58 @@ export class Chat extends DurableObject<Env> {
       }
     }
 
+    const uploadSessions = await this.ctx.storage.list<MediaUploadSession>({
+      prefix: "media-upload:",
+    });
+
+    for (const [sessionStorageKey, session] of uploadSessions) {
+      const leaseActive = session.inFlight > 0 && (session.inFlightUntil || 0) > now;
+      if (leaseActive) continue;
+      if (session.status !== "aborting" &&
+          session.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS > now &&
+          !(session.inFlight > 0 && (session.inFlightUntil || 0) <= now)) continue;
+
+      const claimed = await this.ctx.storage.transaction(async (txn) => {
+        const current = await txn.get<MediaUploadSession>(sessionStorageKey);
+        if (!current) return false;
+        const currentLeaseActive = current.inFlight > 0 &&
+          (current.inFlightUntil || 0) > Date.now();
+        if (currentLeaseActive) return false;
+        if (current.status !== "aborting" &&
+            current.lastActivityAt + MEDIA_UPLOAD_IDLE_TTL_MS > Date.now()) {
+          if (current.inFlight > 0 || current.inFlightUntil) {
+            await txn.put(sessionStorageKey, {
+              ...current, inFlight: 0, inFlightUntil: 0,
+              status: current.status === "completing" ? "active" : current.status,
+            });
+          }
+          return false;
+        }
+        await txn.put(sessionStorageKey, {
+          ...current, status: "aborting", inFlight: 0, inFlightUntil: 0,
+        });
+        return true;
+      });
+      if (!claimed) continue;
+
+      try {
+        await this.env.MEDIA_BUCKET
+          .resumeMultipartUpload(session.key, session.uploadId)
+          .abort();
+        await this.ctx.storage.delete(sessionStorageKey);
+      } catch {
+        // Retry an R2 abort in one hour. Do not silently discard its tracking
+        // record; R2's own seven-day incomplete-upload expiry remains a backstop.
+        await this.ctx.storage.put(sessionStorageKey, {
+          ...session,
+          status: "active",
+          lastActivityAt: Date.now() - MEDIA_UPLOAD_IDLE_TTL_MS + 60 * 60 * 1000,
+          inFlight: 0,
+          inFlightUntil: 0,
+        } satisfies MediaUploadSession);
+      }
+    }
+
     const tasks = await this.ctx.storage.list<RevokeRetry>({
       prefix: "revoke-pending:",
     });
@@ -257,6 +333,86 @@ export class Chat extends DurableObject<Env> {
     const url = new URL(request.url);
 
     if (
+      url.pathname.startsWith("/internal/media-upload-session/") &&
+      request.method === "POST"
+    ) {
+      const internalSecret = request.headers.get("X-Internal-Worker") || "";
+      if (!safeEqual(internalSecret, this.env.DEVICE_REGISTRATION_SECRET)) {
+        return json({ error: "Forbidden" }, 403);
+      }
+      const body = await bodyJson(request);
+      const action = url.pathname.split("/").pop();
+      if (
+        typeof body?.key !== "string" || body.key.length > 1024 ||
+        typeof body?.uploadId !== "string" || !body.uploadId || body.uploadId.length > 1024 ||
+        typeof body?.deviceId !== "string" || !isValidDeviceId(body.deviceId)
+      ) return json({ error: "Invalid upload session" }, 400);
+
+      const storageKey = `media-upload:${body.uploadId}`;
+      const now = Date.now();
+      if (action === "register") {
+        const session: MediaUploadSession = {
+          key: body.key,
+          uploadId: body.uploadId,
+          deviceId: body.deviceId,
+          createdAt: now,
+          lastActivityAt: now,
+          inFlight: 0,
+          inFlightUntil: 0,
+          status: "active",
+        };
+        await this.ctx.storage.put(storageKey, session);
+        await this.scheduleMaintenanceAlarm();
+        return json({ ok: true });
+      }
+      if (action === "begin" || action === "begin-complete" || action === "begin-abort") {
+        const accepted = await this.ctx.storage.transaction(async (txn) => {
+          const session = await txn.get<MediaUploadSession>(storageKey);
+          if (!session || session.key !== body.key || session.deviceId !== body.deviceId) return false;
+          if (action === "begin" && session.status !== "active") return false;
+          if (action !== "begin" && (session.status !== "active" || session.inFlight !== 0)) return false;
+          await txn.put(storageKey, {
+            ...session,
+            status: action === "begin-complete" ? "completing"
+              : action === "begin-abort" ? "aborting" : "active",
+            inFlight: session.inFlight + 1,
+            inFlightUntil: now + MEDIA_UPLOAD_OPERATION_LEASE_MS,
+            lastActivityAt: now,
+          } satisfies MediaUploadSession);
+          return true;
+        });
+        if (accepted) await this.scheduleMaintenanceAlarm();
+        return json({ ok: accepted }, accepted ? 200 : 409);
+      }
+      if (action === "end") {
+        await this.ctx.storage.transaction(async (txn) => {
+          const session = await txn.get<MediaUploadSession>(storageKey);
+          if (!session || session.key !== body.key || session.deviceId !== body.deviceId) return;
+          await txn.put(storageKey, {
+            ...session,
+            inFlight: Math.max(0, session.inFlight - 1),
+            inFlightUntil: session.inFlight > 1 ? session.inFlightUntil : 0,
+            status: session.status === "completing" || session.status === "aborting"
+              ? "active" : session.status,
+            lastActivityAt: Date.now(),
+          } satisfies MediaUploadSession);
+        });
+        await this.scheduleMaintenanceAlarm();
+        return json({ ok: true });
+      }
+      if (action === "finish") {
+        const session = await this.ctx.storage.get<MediaUploadSession>(storageKey);
+        if (session && (session.key !== body.key || session.deviceId !== body.deviceId)) {
+          return json({ error: "Upload session mismatch" }, 409);
+        }
+        await this.ctx.storage.delete(storageKey);
+        await this.scheduleMaintenanceAlarm();
+        return json({ ok: true });
+      }
+      return json({ error: "Not found" }, 404);
+    }
+
+    if (
       url.pathname === "/internal/device-presence" &&
       request.method === "GET"
     ) {
@@ -273,6 +429,29 @@ export class Chat extends DurableObject<Env> {
       });
 
       return json({ online });
+    }
+
+    if (
+      url.pathname === "/internal/device-auth" &&
+      request.method === "POST"
+    ) {
+      const internalSecret = request.headers.get("X-Internal-Worker") || "";
+      if (!safeEqual(internalSecret, this.env.DEVICE_REGISTRATION_SECRET)) {
+        return json({ error: "Forbidden" }, 403);
+      }
+      const body = await bodyJson(request);
+      if (
+        typeof body?.deviceId !== "string" ||
+        !isValidDeviceId(body.deviceId) ||
+        typeof body?.token !== "string" ||
+        body.token.length < 32 ||
+        body.token.length > 256
+      ) return json({ error: "Invalid device credentials" }, 400);
+      const record = await this.ctx.storage.get<DeviceRecord>(`device:${body.deviceId}`);
+      if (!record || record.revoked || !safeEqual(record.tokenHash, await hash(body.token))) {
+        return json({ error: "Invalid device credentials" }, 401);
+      }
+      return json({ ok: true, deviceId: record.deviceId });
     }
 
     if (
@@ -1117,6 +1296,320 @@ export class Chat extends DurableObject<Env> {
   }
 }
 
+async function mediaSignature(secret: string, value: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(value));
+  return base64url(new Uint8Array(signature));
+}
+
+async function handleAdminMedia(request: Request, env: Env, url: URL): Promise<Response> {
+  const authorization = request.headers.get("Authorization") || "";
+  const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+  if (!await verifyAdmin(token, env.DEVICE_REGISTRATION_SECRET)) {
+    return json({ error: "Unauthorized" }, 401);
+  }
+
+  if (url.pathname === "/api/media") {
+    if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
+    const deviceIdValue = url.searchParams.get("deviceId") || "";
+    if (!isValidDeviceId(deviceIdValue)) return json({ error: "Invalid device ID" }, 400);
+    const prefix = `${deviceIdValue}/`;
+    const listed = await env.MEDIA_BUCKET.list({ prefix, limit: 1000 });
+    const media = listed.objects.map((object) => ({
+      key: object.key,
+      size: object.size,
+      uploadedAt: object.uploaded,
+      etag: object.etag,
+      category: object.key.split("/")[1] || "recordings",
+      fileName: object.customMetadata?.originalFileName || object.key.split("/").pop() || "recording",
+      contentType: object.httpMetadata?.contentType || "application/octet-stream",
+    }));
+    return json({ media, truncated: listed.truncated });
+  }
+
+  if (url.pathname === "/api/media/access") {
+    if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+    const body = await bodyJson(request);
+    const key = typeof body?.key === "string" ? body.key : "";
+    const deviceIdValue = typeof body?.deviceId === "string" ? body.deviceId : "";
+    if (!isValidDeviceId(deviceIdValue) || !key.startsWith(`${deviceIdValue}/`) ||
+        key.length > 1024 || key.includes("..")) {
+      return json({ error: "Invalid media key" }, 400);
+    }
+    const object = await env.MEDIA_BUCKET.head(key);
+    if (!object) return json({ error: "Media not found" }, 404);
+    const expires = Date.now() + 5 * 60 * 1000;
+    const payload = `${key}\n${expires}`;
+    const signature = await mediaSignature(env.DEVICE_REGISTRATION_SECRET, payload);
+    return json({
+      url: `/media/file?key=${encodeURIComponent(key)}&expires=${expires}&sig=${encodeURIComponent(signature)}`,
+      expiresAt: expires,
+    });
+  }
+  return json({ error: "Not found" }, 404);
+}
+
+async function serveSignedMedia(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405 });
+  }
+  const key = url.searchParams.get("key") || "";
+  const expires = Number(url.searchParams.get("expires"));
+  const signature = url.searchParams.get("sig") || "";
+  const first = key.split("/")[0] || "";
+  if (!isValidDeviceId(first) || !key.startsWith(`${first}/`) ||
+      !Number.isSafeInteger(expires) || expires <= Date.now() ||
+      expires > Date.now() + 6 * 60 * 1000 || !signature) {
+    return new Response("Invalid or expired media link", { status: 403 });
+  }
+  const expected = await mediaSignature(env.DEVICE_REGISTRATION_SECRET, `${key}\n${expires}`);
+  if (!safeEqual(signature, expected)) return new Response("Invalid media link", { status: 403 });
+
+  const head = await env.MEDIA_BUCKET.head(key);
+  if (!head) return new Response("Media not found", { status: 404 });
+  const rangeHeader = request.headers.get("Range");
+  let object: R2ObjectBody | null;
+  let status = 200;
+  const headers = new Headers();
+  if (rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+    if (!match || (!match[1] && !match[2])) {
+      return new Response("Invalid range", { status: 416, headers: { "Content-Range": `bytes */${head.size}` } });
+    }
+    let start: number;
+    let end: number;
+    if (!match[1]) {
+      const suffix = Number(match[2]);
+      if (!Number.isSafeInteger(suffix) || suffix <= 0) return new Response(null, { status: 416 });
+      start = Math.max(0, head.size - suffix);
+      end = head.size - 1;
+    } else {
+      start = Number(match[1]);
+      end = match[2] ? Math.min(Number(match[2]), head.size - 1) : head.size - 1;
+    }
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= head.size) {
+      return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${head.size}` } });
+    }
+    object = await env.MEDIA_BUCKET.get(key, { range: { offset: start, length: end - start + 1 } });
+    status = 206;
+    headers.set("Content-Range", `bytes ${start}-${end}/${head.size}`);
+    headers.set("Content-Length", String(end - start + 1));
+  } else {
+    object = await env.MEDIA_BUCKET.get(key);
+    headers.set("Content-Length", String(head.size));
+  }
+  if (!object) return new Response("Media not found", { status: 404 });
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("Content-Type", head.httpMetadata?.contentType || "application/octet-stream");
+  headers.set("Content-Disposition", `inline; filename="${(head.customMetadata?.originalFileName || key.split("/").pop() || "recording").replace(/["\\\\\r\n]/g, "_")}"`);
+  headers.set("Cache-Control", "private, no-store");
+  headers.set("ETag", head.httpEtag);
+  return new Response(request.method === "HEAD" ? null : object.body, { status, headers });
+}
+
+async function authorizeMediaDevice(
+  request: Request,
+  env: Env,
+): Promise<{ deviceId: string } | Response> {
+  const deviceId = request.headers.get("X-HP-Device-ID") || "";
+  const authorization = request.headers.get("Authorization") || "";
+  const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+  if (!isValidDeviceId(deviceId) || token.length < 32 || token.length > 256) {
+    return json({ error: "Device authentication required" }, 401);
+  }
+  const registry = env.Chat.get(env.Chat.idFromName("__hp_registry_v1__"));
+  const response = await registry.fetch(new Request("https://registry.internal/internal/device-auth", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Internal-Worker": env.DEVICE_REGISTRATION_SECRET,
+    },
+    body: JSON.stringify({ deviceId, token }),
+  }));
+  if (!response.ok) return json({ error: "Device authentication failed" }, 401);
+  return { deviceId };
+}
+
+function mediaCorsHeaders(): HeadersInit {
+  return {
+    "Cache-Control": "no-store",
+    "Access-Control-Allow-Origin": "https://hpws.webae.workers.dev",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-HP-Device-ID",
+  };
+}
+
+async function updateMediaUploadSession(
+  env: Env,
+  action: "register" | "begin" | "begin-complete" | "begin-abort" | "end" | "finish",
+  session: { key: string; uploadId: string; deviceId: string },
+): Promise<boolean> {
+  const registry = env.Chat.get(env.Chat.idFromName("__hp_registry_v1__"));
+  const response = await registry.fetch(new Request(
+    `https://registry.internal/internal/media-upload-session/${action}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Internal-Worker": env.DEVICE_REGISTRATION_SECRET,
+      },
+      body: JSON.stringify(session),
+    },
+  ));
+  if (!response.ok) return false;
+  const result = await response.json() as { ok?: boolean };
+  return result.ok === true;
+}
+
+async function handleMediaUpload(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: mediaCorsHeaders() });
+  }
+  if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+  const auth = await authorizeMediaDevice(request, env);
+  if (auth instanceof Response) return auth;
+
+  try {
+    if (url.pathname === "/api/media/uploads/init") {
+      const body = await bodyJson(request);
+      const category = body?.category;
+      const contentType = typeof body?.contentType === "string" ? body.contentType.slice(0, 120) : "";
+      const fileName = typeof body?.fileName === "string" ? body.fileName.slice(0, 180) : "";
+      const size = body?.size;
+      if (
+        !["audio_recordings", "video_recordings", "hidden_photos", "hidden_videos"].includes(category) ||
+        !/^(audio|video|image)\/[a-zA-Z0-9.+-]+$/.test(contentType) ||
+        (category === "hidden_photos" && !contentType.startsWith("image/")) ||
+        (category === "hidden_videos" && !contentType.startsWith("video/")) ||
+        (category === "audio_recordings" && !contentType.startsWith("audio/")) ||
+        (category === "video_recordings" && !contentType.startsWith("video/")) ||
+        !fileName || fileName.includes("/") || fileName.includes("\\") ||
+        !Number.isSafeInteger(size) || size <= 0 || size > 5 * 1024 * 1024 * 1024
+      ) return json({ error: "Invalid upload metadata" }, 400);
+      const extension = fileName.includes(".") ? fileName.split(".").pop()!.replace(/[^a-zA-Z0-9]/g, "").slice(0, 10) : "bin";
+      const key = `${auth.deviceId}/${category}/${crypto.randomUUID()}.${extension || "bin"}`;
+      const upload = await env.MEDIA_BUCKET.createMultipartUpload(key, {
+        httpMetadata: { contentType },
+        customMetadata: {
+          deviceId: auth.deviceId,
+          category,
+          originalFileName: fileName,
+          expectedSize: String(size),
+        },
+      });
+      const session = { key, uploadId: upload.uploadId, deviceId: auth.deviceId };
+      if (!await updateMediaUploadSession(env, "register", session)) {
+        try { await upload.abort(); } catch {}
+        return json({ error: "Unable to register upload session safely" }, 503);
+      }
+      return json({ ok: true, key, uploadId: upload.uploadId, partSize: 16 * 1024 * 1024 });
+    }
+
+    if (url.pathname === "/api/media/uploads/part") {
+      const key = url.searchParams.get("key") || "";
+      const uploadId = url.searchParams.get("uploadId") || "";
+      const partNumber = Number(url.searchParams.get("partNumber"));
+      if (
+        !key.startsWith(`${auth.deviceId}/`) ||
+        !uploadId || uploadId.length > 1024 ||
+        !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000 ||
+        !request.body
+      ) return json({ error: "Invalid upload part request" }, 400);
+      const contentLength = Number(request.headers.get("Content-Length") || 0);
+      if (contentLength > 64 * 1024 * 1024) return json({ error: "Upload part exceeds 64 MiB" }, 413);
+      const session = { key, uploadId, deviceId: auth.deviceId };
+      if (!await updateMediaUploadSession(env, "begin", session)) {
+        return json({ error: "Upload session is missing, expired, or being cleaned up" }, 409);
+      }
+      try {
+        const upload = env.MEDIA_BUCKET.resumeMultipartUpload(key, uploadId);
+        const result = await upload.uploadPart(partNumber, request.body);
+        return json({ ok: true, partNumber, etag: result.etag });
+      } finally {
+        await updateMediaUploadSession(env, "end", session);
+      }
+    }
+
+    if (url.pathname === "/api/media/uploads/complete") {
+      const body = await bodyJson(request);
+      const key = typeof body?.key === "string" ? body.key : "";
+      const uploadId = typeof body?.uploadId === "string" ? body.uploadId : "";
+      const rawParts = body?.parts;
+      if (!key.startsWith(`${auth.deviceId}/`) || !uploadId ||
+          !Array.isArray(rawParts) || rawParts.length < 1 || rawParts.length > 10000) {
+        return json({ error: "Invalid completion request" }, 400);
+      }
+      const parts: R2UploadedPart[] = [];
+      let previous = 0;
+      for (const part of rawParts) {
+        if (!Number.isInteger(part?.partNumber) || part.partNumber <= previous ||
+            part.partNumber > 10000 || typeof part?.etag !== "string" ||
+            part.etag.length < 1 || part.etag.length > 256) {
+          return json({ error: "Invalid uploaded part list" }, 400);
+        }
+        previous = part.partNumber;
+        parts.push({ partNumber: part.partNumber, etag: part.etag });
+      }
+      const session = { key, uploadId, deviceId: auth.deviceId };
+      if (!await updateMediaUploadSession(env, "begin-complete", session)) {
+        return json({ error: "Upload session is missing, busy, or being cleaned up" }, 409);
+      }
+      let object: R2Object;
+      try {
+        const upload = env.MEDIA_BUCKET.resumeMultipartUpload(key, uploadId);
+        object = await upload.complete(parts);
+      } catch (error) {
+        await updateMediaUploadSession(env, "end", session);
+        throw error;
+      }
+      await updateMediaUploadSession(env, "finish", session);
+      const expectedSize = Number(object.customMetadata?.expectedSize);
+      if (!Number.isSafeInteger(expectedSize) || object.size !== expectedSize) {
+        return json({
+          error: "Uploaded object size does not match the declared source size",
+          verified: false,
+          key,
+          size: object.size,
+        }, 409);
+      }
+      return json({
+        ok: true,
+        verified: true,
+        key,
+        etag: object.etag,
+        size: object.size,
+        uploadedAt: new Date().toISOString(),
+      });
+    }
+
+    if (url.pathname === "/api/media/uploads/abort") {
+      const body = await bodyJson(request);
+      const key = typeof body?.key === "string" ? body.key : "";
+      const uploadId = typeof body?.uploadId === "string" ? body.uploadId : "";
+      if (!key.startsWith(`${auth.deviceId}/`) || !uploadId) {
+        return json({ error: "Invalid abort request" }, 400);
+      }
+      const session = { key, uploadId, deviceId: auth.deviceId };
+      if (!await updateMediaUploadSession(env, "begin-abort", session)) {
+        return json({ error: "Upload session is missing, busy, or being cleaned up" }, 409);
+      }
+      try {
+        await env.MEDIA_BUCKET.resumeMultipartUpload(key, uploadId).abort();
+        await updateMediaUploadSession(env, "finish", session);
+        return json({ ok: true, aborted: true });
+      } catch (error) {
+        await updateMediaUploadSession(env, "end", session);
+        throw error;
+      }
+    }
+    return json({ error: "Not found" }, 404);
+  } catch {
+    return json({ error: "Media upload operation failed" }, 500);
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -1129,10 +1622,22 @@ export default {
       });
     }
 
+    if (url.pathname.startsWith("/api/media/uploads/")) {
+      return handleMediaUpload(request, env, url);
+    }
+
+    if (url.pathname === "/api/media" || url.pathname === "/api/media/access") {
+      return handleAdminMedia(request, env, url);
+    }
+
     if (url.pathname.startsWith("/api/")) {
       const registryId = env.Chat.idFromName("__hp_registry_v1__");
       const registry = env.Chat.get(registryId);
       return registry.fetch(request);
+    }
+
+    if (url.pathname === "/media/file") {
+      return serveSignedMedia(request, env, url);
     }
 
     if (url.pathname === "/ws") {
